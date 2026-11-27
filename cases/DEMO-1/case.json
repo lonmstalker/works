@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "repoId": "orders-service",
+  "baseCommit": "REPLACE_WITH_FULL_BASE_COMMIT_SHA",
+  "shiftLeft": {
+    "adapterConfig": {
+      "hidePaths": [
+        "src/test/resources/shift-left/DEMO-1",
+        "src/test/java/ru/demo/ShiftLeftRunnerTest.java"
+      ],
+      "scenarioPaths": ["src/test/resources/shift-left/DEMO-1"],
+      "toggleFieldPath": "enabled"
+    },
+    "mavenArgs": ["test", "-Dtest=ShiftLeftRunnerTest"]
+  },
+  "unit": {
+    "assetsDir": "unit",
+    "mavenArgs": ["test", "-Dtest=OrderPolicyUnitTest"],
+    "expected": [{"scenario": "ru.demo.OrderPolicyUnitTest#calculatesOrderLimit"}]
+  },
+  "baselineRed": [
+    {"test": {"scenario": "ru.demo.ShiftLeftRunnerTest#demoScenario"}, "messageContains": "LIMIT"}
+  ]
+}

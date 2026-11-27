@@ -1,0 +1,21 @@
+{
+  "runnerPrivateRoot": "./work/private",
+  "agentRoot": "./work/agent",
+  "evalRoot": "./work/eval",
+  "repos": {
+    "orders-service": {
+      "mirrorPath": "/path/to/local/mirror/orders-service"
+    }
+  },
+  "providers": {
+    "gigacode": {
+      "homeTemplate": null,
+      "executable": "gigacode",
+      "approvalMode": "yolo",
+      "trustMcps": true,
+      "allowedMcps": [],
+      "excludedMcps": [],
+      "extraDeniedPermissions": []
+    }
+  }
+}

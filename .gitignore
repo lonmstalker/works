@@ -1,0 +1,16 @@
+# Maven build output
+target/
+
+# IDE metadata
+.idea/
+*.iml
+.vscode/
+
+# OS metadata
+.DS_Store
+Thumbs.db
+
+# Local benchmark workspace, reports and machine-specific config
+/work/
+/runs/
+/runner-config.json
