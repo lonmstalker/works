@@ -17,25 +17,25 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import org.jspecify.annotations.Nullable;
 import ru.bench.contract.ReportSource;
 import ru.bench.contract.SuiteSpec;
-import ru.bench.contract.TestId;
 import ru.bench.runner.config.RepoEntry;
+import ru.bench.runner.config.RunnerConfig;
 import ru.bench.runner.model.SuiteRun;
 import ru.bench.runner.model.TestRow;
 import ru.bench.runner.sandbox.ProcessExecutor;
 import ru.bench.runner.spi.TestReportParser;
 
 /**
- * Запускает Maven для конкретной фазы (Preflight / Eval Shift-Left / Eval Unit) и собирает SuiteRun.
+ * Запускает Maven для любого тестового набора на фазах Preflight / Eval / Validate,
+ * защищает запуск от skipTests и многомодульного падения Surefire 3.x и точно классифицирует ошибки компиляции.
  */
 public final class MavenRunner {
-
-    private static final Duration DEFAULT_MAVEN_TIMEOUT = Duration.ofMinutes(15);
 
     private final ProcessExecutor executor;
     private final Map<String, TestReportParser> parsers;
@@ -46,26 +46,24 @@ public final class MavenRunner {
     }
 
     public SuiteRun runSuite(
-            SuiteRun.Phase phase,
+            SuiteRun.Stage stage,
             Path projectDir,
             SuiteSpec suite,
-            List<TestId> extraRequiredTests,
+            List<String> extraRequiredTests,
             RepoEntry repoEntry,
-            @Nullable Path mavenRepoLocal,
+            RunnerConfig runnerConfig,
             Path mavenLogFile) throws IOException, InterruptedException {
-        Set<TestId> allExpected = new LinkedHashSet<>(suite.expected());
+        Set<String> allExpected = new LinkedHashSet<>(suite.expected());
         allExpected.addAll(extraRequiredTests);
 
         cleanPreviousReportFiles(projectDir, suite.reports());
 
-        List<String> cmd = buildCommand(projectDir, suite, repoEntry, mavenRepoLocal);
-        Map<String, String> env = new HashMap<>();
-        if (repoEntry.javaHome() != null) {
-            env.put("JAVA_HOME", repoEntry.javaHome().toString());
-        }
+        List<String> cmd = buildCommand(projectDir, suite, repoEntry, runnerConfig);
+        Map<String, String> env = buildMavenEnv(repoEntry, runnerConfig);
+        Duration timeout = Duration.ofMinutes(runnerConfig.effectiveMavenTimeoutMinutes());
 
         long startNanos = System.nanoTime();
-        ProcessExecutor.Result res = executor.run(cmd, projectDir, env, DEFAULT_MAVEN_TIMEOUT);
+        ProcessExecutor.Result res = executor.run(cmd, projectDir, env, timeout);
         long durationMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
 
         String combinedLog = res.stdout() + (res.stderr().isBlank() ? "" : "\n--- STDERR ---\n" + res.stderr());
@@ -74,13 +72,14 @@ public final class MavenRunner {
 
         if (res.timedOut()) {
             return new SuiteRun(
-                    phase,
+                    suite.name(),
+                    stage,
                     SuiteRun.Status.TIMEOUT,
                     null,
                     durationMs,
                     allExpected.stream().map(id -> notRunRow(id, "Превышен таймаут сборки Maven")).toList(),
                     mavenLogFile,
-                    "Превышен таймаут запуска Maven");
+                    "Превышен таймаут запуска Maven (" + runnerConfig.effectiveMavenTimeoutMinutes() + " мин)");
         }
 
         List<TestRow> observed = new ArrayList<>();
@@ -99,7 +98,8 @@ public final class MavenRunner {
             }
         } catch (IOException parseError) {
             return new SuiteRun(
-                    phase,
+                    suite.name(),
+                    stage,
                     SuiteRun.Status.REPORT_ERROR,
                     res.exitCode(),
                     durationMs,
@@ -108,14 +108,56 @@ public final class MavenRunner {
                     parseError.getMessage());
         }
 
-        boolean testCompileError = isTestCompileFailure(combinedLog);
-        boolean mainCompileError = !testCompileError && combinedLog.contains("COMPILATION ERROR");
+        CompileFailure compileFailure = detectCompileFailure(res.exitCode(), combinedLog);
+        boolean testCompileError = compileFailure == CompileFailure.TEST_COMPILE;
+        boolean mainCompileError = compileFailure == CompileFailure.MAIN_COMPILE;
 
         List<TestRow> finalRows = appendMissingExpected(observed, allExpected, testCompileError, mainCompileError);
         SuiteRun.Status status = classifySuiteStatus(
                 res.exitCode(), testCompileError, mainCompileError, observed.isEmpty(), finalRows);
         return new SuiteRun(
-                phase, status, res.exitCode(), durationMs, finalRows, mavenLogFile, extractShortDetail(status, combinedLog));
+                suite.name(),
+                stage,
+                status,
+                res.exitCode(),
+                durationMs,
+                finalRows,
+                mavenLogFile,
+                extractShortDetail(status, combinedLog));
+    }
+
+    private enum CompileFailure {
+        NONE,
+        MAIN_COMPILE,
+        TEST_COMPILE
+    }
+
+    /**
+     * Определяет фазу сбоя компиляции по итоговой строке `[ERROR] Failed to execute goal ...`,
+     * а не по случайному упоминанию `testCompile` в логах соседних модулей reactor.
+     * Работает для Java (maven-compiler-plugin:testCompile), Kotlin (test-compile) и Groovy.
+     */
+    static CompileFailure detectCompileFailure(int exitCode, String log) {
+        if (exitCode == 0) {
+            return CompileFailure.NONE;
+        }
+        for (String line : log.split("\\R")) {
+            String trimmed = line.trim();
+            if (!trimmed.contains("Failed to execute goal")) {
+                continue;
+            }
+            String lower = trimmed.toLowerCase(Locale.ROOT);
+            if (lower.contains(":testcompile") || lower.contains(":test-compile")) {
+                return CompileFailure.TEST_COMPILE;
+            }
+            if (lower.contains(":compile ") || lower.contains(":compile(") || lower.endsWith(":compile")) {
+                return CompileFailure.MAIN_COMPILE;
+            }
+        }
+        if (log.contains("COMPILATION ERROR")) {
+            return CompileFailure.MAIN_COMPILE;
+        }
+        return CompileFailure.NONE;
     }
 
     /**
@@ -138,11 +180,6 @@ public final class MavenRunner {
         return rel.startsWith(normalizedSourceModule + "/") ? source : null;
     }
 
-    private static boolean isTestCompileFailure(String log) {
-        return log.contains("COMPILATION ERROR")
-                && (log.contains(":testCompile") || log.contains("Failed to execute goal") && log.contains("testCompile"));
-    }
-
     private TestReportParser requireParser(String id) {
         TestReportParser parser = parsers.get(id);
         if (parser == null) {
@@ -152,17 +189,48 @@ public final class MavenRunner {
     }
 
     private List<String> buildCommand(
-            Path projectDir, SuiteSpec suite, RepoEntry repoEntry, @Nullable Path mavenRepoLocal) {
+            Path projectDir, SuiteSpec suite, RepoEntry repoEntry, RunnerConfig runnerConfig) {
         List<String> cmd = new ArrayList<>();
         cmd.add(resolveMavenExecutable(projectDir, repoEntry));
         cmd.add("-B");
+        // Защита от <skipTests>true</skipTests>, перезапусков и падения Surefire 3.x на модулях без целевого теста.
+        cmd.add("-DskipTests=false");
+        cmd.add("-Dmaven.test.skip=false");
+        cmd.add("-DskipITs=false");
         cmd.add("-Dsurefire.rerunFailingTestsCount=0");
         cmd.add("-Dfailsafe.rerunFailingTestsCount=0");
-        if (mavenRepoLocal != null) {
-            cmd.add("-Dmaven.repo.local=" + mavenRepoLocal);
+        cmd.add("-Dsurefire.failIfNoSpecifiedTests=false");
+        cmd.add("-Dfailsafe.failIfNoSpecifiedTests=false");
+
+        Path settings = repoEntry.mavenSettings() != null ? repoEntry.mavenSettings() : runnerConfig.mavenSettings();
+        if (settings != null) {
+            cmd.add("-s");
+            cmd.add(settings.toString());
         }
+        if (runnerConfig.mavenRepoLocal() != null) {
+            cmd.add("-Dmaven.repo.local=" + runnerConfig.mavenRepoLocal());
+        }
+        cmd.addAll(runnerConfig.extraMavenArgs());
+        cmd.addAll(repoEntry.extraMavenArgs());
         cmd.addAll(suite.mavenArgs());
         return cmd;
+    }
+
+    private static Map<String, String> buildMavenEnv(RepoEntry repoEntry, RunnerConfig runnerConfig) {
+        Map<String, String> env = new HashMap<>();
+        if (repoEntry.javaHome() != null) {
+            env.put("JAVA_HOME", repoEntry.javaHome().toString());
+        }
+        if (!runnerConfig.mavenPassThroughEnv().isEmpty()) {
+            Map<String, String> hostEnv = System.getenv();
+            for (String key : runnerConfig.mavenPassThroughEnv()) {
+                String val = ProcessExecutor.findEnvIgnoreCase(hostEnv, key);
+                if (val != null) {
+                    env.put(key, val);
+                }
+            }
+        }
+        return env;
     }
 
     private static String resolveMavenExecutable(Path projectDir, RepoEntry repoEntry) {
@@ -204,11 +272,11 @@ public final class MavenRunner {
     }
 
     private static List<TestRow> appendMissingExpected(
-            List<TestRow> observed, Set<TestId> expected, boolean testCompileError, boolean mainCompileError) {
+            List<TestRow> observed, Set<String> expected, boolean testCompileError, boolean mainCompileError) {
         if (expected.isEmpty()) {
             return observed;
         }
-        Set<TestId> seen = new HashSet<>();
+        Set<String> seen = new HashSet<>();
         for (TestRow row : observed) {
             seen.add(row.id());
         }
@@ -218,7 +286,7 @@ public final class MavenRunner {
                 : mainCompileError
                         ? "Тест не запускался: ошибка компиляции проекта"
                         : "Ожидаемый тест отсутствует в отчётах Maven";
-        for (TestId exp : expected) {
+        for (String exp : expected) {
             if (!seen.contains(exp)) {
                 merged.add(notRunRow(exp, reason));
             }
@@ -226,10 +294,10 @@ public final class MavenRunner {
         return merged;
     }
 
-    private static TestRow notRunRow(TestId id, String reason) {
+    private static TestRow notRunRow(String id, String reason) {
         return new TestRow(
                 id,
-                id.scenario(),
+                id,
                 TestRow.Status.NOT_RUN,
                 0.0,
                 List.of(new TestRow.Attempt(TestRow.Status.NOT_RUN, null, reason, null)));
@@ -238,7 +306,10 @@ public final class MavenRunner {
     private static void cleanPreviousReportFiles(Path projectDir, List<ReportSource> sources) throws IOException {
         for (ReportSource source : sources) {
             for (Path existing : findMatchingFiles(projectDir, source.glob())) {
-                Files.deleteIfExists(existing);
+                Path canonical = existing.toAbsolutePath().normalize();
+                if (resolveModuleForFile(projectDir, canonical, source) != null) {
+                    Files.deleteIfExists(canonical);
+                }
             }
         }
     }

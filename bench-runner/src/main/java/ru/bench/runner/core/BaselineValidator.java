@@ -4,16 +4,15 @@ import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
-import ru.bench.contract.CaseSpec;
 import ru.bench.contract.ExpectedRed;
-import ru.bench.contract.TestId;
+import ru.bench.contract.SuiteSpec;
 import ru.bench.runner.model.SuiteRun;
 import ru.bench.runner.model.TestRow;
 
 /**
- * Проверяет результат Preflight (shift-left ДО агента):
- * без бизнес-логики целевые shift-left тесты обязаны реально запуститься и предметно упасть.
- * Возвращает список подтверждённых красных и всех наблюдавшихся на baseline TestId,
+ * Проверяет результат Preflight любого тестового набора ДО агента:
+ * без бизнес-логики целевые тесты обязаны реально запуститься и предметно упасть.
+ * Возвращает список подтверждённых красных и всех наблюдавшихся на baseline строковых ключей тестов,
  * чтобы после агента ни один тест не мог бесследно исчезнуть.
  */
 public final class BaselineValidator {
@@ -27,36 +26,36 @@ public final class BaselineValidator {
     public record ValidationResult(
             Decision decision,
             String reason,
-            List<TestId> confirmedRedTests,
-            List<TestId> requiredAfterAgentTests) {
+            List<String> confirmedRedTests,
+            List<String> requiredAfterAgentTests) {
         public ValidationResult {
             confirmedRedTests = List.copyOf(confirmedRedTests);
             requiredAfterAgentTests = List.copyOf(requiredAfterAgentTests);
         }
     }
 
-    public ValidationResult validate(CaseSpec spec, SuiteRun preflight) {
+    public ValidationResult validate(SuiteSpec suite, SuiteRun preflight) {
         if (preflight.status() == SuiteRun.Status.TEST_COMPILE_ERROR
                 || preflight.status() == SuiteRun.Status.BUILD_ERROR
                 || preflight.status() == SuiteRun.Status.REPORT_ERROR
                 || preflight.status() == SuiteRun.Status.TIMEOUT) {
             return new ValidationResult(
                     Decision.PREFLIGHT_ERROR,
-                    "Preflight завершился сбоем (" + preflight.status() + "): " + preflight.detail(),
+                    "Preflight '" + suite.name() + "' завершился сбоем (" + preflight.status() + "): " + preflight.detail(),
                     List.of(),
                     List.of());
         }
         if (preflight.status() == SuiteRun.Status.NO_TESTS) {
             return new ValidationResult(
                     Decision.SKIP_NOT_RED,
-                    "Preflight не запустил ни одного shift-left теста — проверять нечего",
+                    "Preflight '" + suite.name() + "' не запустил ни одного теста — проверять нечего",
                     List.of(),
                     List.of());
         }
 
-        List<ExpectedRed> requiredReds = resolveRequiredReds(spec);
+        List<ExpectedRed> requiredReds = resolveRequiredReds(suite);
         if (requiredReds.isEmpty()) {
-            Set<TestId> observedReds = new LinkedHashSet<>();
+            Set<String> observedReds = new LinkedHashSet<>();
             boolean sawInfraOrRuntimeError = false;
             for (TestRow row : preflight.tests()) {
                 if (row.status() == TestRow.Status.FAILED) {
@@ -68,25 +67,26 @@ public final class BaselineValidator {
             if (!observedReds.isEmpty()) {
                 return new ValidationResult(
                         Decision.PROCEED_TO_AGENT,
-                        "Обнаружены красные shift-left тесты на базе (" + observedReds.size() + ")",
+                        "Сьют '" + suite.name() + "': обнаружены красные тесты на базе (" + observedReds.size() + ")",
                         List.copyOf(observedReds),
                         collectRequiredAfterAgentTests(preflight, observedReds));
             }
             if (sawInfraOrRuntimeError) {
                 return new ValidationResult(
                         Decision.PREFLIGHT_ERROR,
-                        "Preflight упал с ошибкой выполнения (ERROR) без явного baselineRed — проверьте окружение или задайте errorType/messageContains",
+                        "Preflight '" + suite.name()
+                                + "' упал с ошибкой выполнения (ERROR) без явного baselineRed — проверьте окружение или задайте errorType/messageContains",
                         List.of(),
                         List.of());
             }
             return new ValidationResult(
                     Decision.SKIP_NOT_RED,
-                    "Все shift-left тесты уже зелёные на базовом коммите",
+                    "Все тесты сьюта '" + suite.name() + "' уже зелёные на базовом коммите",
                     List.of(),
                     List.of());
         }
 
-        Set<TestId> confirmed = new LinkedHashSet<>();
+        Set<String> confirmed = new LinkedHashSet<>();
         for (ExpectedRed expectedRed : requiredReds) {
             List<TestRow> matched = preflight.tests().stream()
                     .filter(row -> row.id().equals(expectedRed.test()))
@@ -94,14 +94,14 @@ public final class BaselineValidator {
             if (matched.isEmpty()) {
                 return new ValidationResult(
                         Decision.SKIP_NOT_RED,
-                        "Целевой shift-left тест не найден в отчёте Preflight: " + expectedRed.test().scenario(),
+                        "Целевой тест сьюта '" + suite.name() + "' не найден в отчёте Preflight: " + expectedRed.test(),
                         List.of(),
                         List.of());
             }
             if (matched.stream().anyMatch(r -> r.status() == TestRow.Status.CONTAINER_ERROR)) {
                 return new ValidationResult(
                         Decision.PREFLIGHT_ERROR,
-                        "Ошибка контейнера/@BeforeAll вместо предметного падения: " + expectedRed.test().scenario(),
+                        "Ошибка контейнера/@BeforeAll вместо предметного падения: " + expectedRed.test(),
                         List.of(),
                         List.of());
             }
@@ -110,7 +110,7 @@ public final class BaselineValidator {
                     && matched.stream().noneMatch(r -> r.status() == TestRow.Status.FAILED)) {
                 return new ValidationResult(
                         Decision.PREFLIGHT_ERROR,
-                        "Ошибка выполнения (ERROR) вместо assertion на Preflight: " + expectedRed.test().scenario()
+                        "Ошибка выполнения (ERROR) вместо assertion на Preflight: " + expectedRed.test()
                                 + " — укажите errorType/messageContains явно или проверьте окружение",
                         List.of(),
                         List.of());
@@ -118,8 +118,8 @@ public final class BaselineValidator {
             if (matched.stream().noneMatch(row -> matchesExpectedRed(row, expectedRed))) {
                 return new ValidationResult(
                         Decision.SKIP_NOT_RED,
-                        "Целевой тест " + expectedRed.test().scenario()
-                                + " не упал по ожидаемой причине (факт: " + matched.getFirst().status() + ")",
+                        "Целевой тест " + expectedRed.test()
+                                + " не упал по ожидаемой причине (факт: " + matched.get(0).status() + ")",
                         List.of(),
                         List.of());
             }
@@ -127,13 +127,13 @@ public final class BaselineValidator {
         }
         return new ValidationResult(
                 Decision.PROCEED_TO_AGENT,
-                "Все " + confirmed.size() + " целевых shift-left тестов подтверждённо красные на базе",
+                "Сьют '" + suite.name() + "': все " + confirmed.size() + " целевых тестов подтверждённо красные на базе",
                 List.copyOf(confirmed),
                 collectRequiredAfterAgentTests(preflight, confirmed));
     }
 
-    private static List<TestId> collectRequiredAfterAgentTests(SuiteRun preflight, Set<TestId> confirmed) {
-        Set<TestId> required = new LinkedHashSet<>(confirmed);
+    private static List<String> collectRequiredAfterAgentTests(SuiteRun preflight, Set<String> confirmed) {
+        Set<String> required = new LinkedHashSet<>(confirmed);
         for (TestRow row : preflight.tests()) {
             if (row.status() != TestRow.Status.SKIPPED && row.status() != TestRow.Status.NOT_RUN) {
                 required.add(row.id());
@@ -142,15 +142,15 @@ public final class BaselineValidator {
         return List.copyOf(required);
     }
 
-    private static List<ExpectedRed> resolveRequiredReds(CaseSpec spec) {
-        if (!spec.baselineRed().isEmpty()) {
-            return spec.baselineRed();
+    private static List<ExpectedRed> resolveRequiredReds(SuiteSpec suite) {
+        if (!suite.baselineRed().isEmpty()) {
+            return suite.baselineRed();
         }
-        if (spec.shiftLeft() == null || spec.shiftLeft().expected().isEmpty()) {
+        if (suite.expected().isEmpty()) {
             return List.of();
         }
         List<ExpectedRed> inferred = new ArrayList<>();
-        for (TestId id : spec.shiftLeft().expected()) {
+        for (String id : suite.expected()) {
             inferred.add(new ExpectedRed(id, null, null));
         }
         return inferred;

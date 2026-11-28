@@ -5,14 +5,16 @@ import java.util.List;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Полный результат прогона одного кейса.
+ * Полный результат прогона или валидации одного кейса.
  */
 public record CaseRun(
         String jiraKey,
-        String repoId,
+        String repoLabel,
+        @Nullable String branch,
         String runId,
         String providerId,
         String baseCommit,
+        @Nullable String solutionCommit,
         Status status,
         long durationMs,
         @Nullable String summaryNote,

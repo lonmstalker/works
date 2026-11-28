@@ -10,8 +10,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import ru.bench.contract.ReportSource;
 import ru.bench.contract.SuiteSpec;
-import ru.bench.contract.TestId;
 import ru.bench.runner.config.RepoEntry;
+import ru.bench.runner.config.RunnerConfig;
 import ru.bench.runner.model.SuiteRun;
 import ru.bench.runner.sandbox.ProcessExecutor;
 
@@ -19,67 +19,85 @@ final class MavenRunnerTest {
 
     @Test
     void doesNotAllowGreenNeighborModuleTestToSatisfyMissingTargetModuleTest(@TempDir Path tempDir) throws Exception {
-        // Имитируем многомодульный проект: есть XML только в module-b, а целевой тест ждали в module-a
-        // (проверяем как с дефолтным ReportSource(".", ...), так и с явным ReportSource("module-a", ...)).
         Path projectDir = tempDir.resolve("multi");
         Files.createDirectories(projectDir);
         Path fakeMvn = createFakeMavenWritingModuleBXml(tempDir);
 
         MavenRunner runner = new MavenRunner(new ProcessExecutor(), Map.of(SurefireXmlParser.ID, new SurefireXmlParser()));
-        TestId expectedModuleA = new TestId("module-a", "surefire", "ru.demo.SameTest#works");
+        String expectedModuleA = "module-a::ru.demo.SameTest#works";
+        RepoEntry repoEntry = new RepoEntry(tempDir, null, fakeMvn.toString(), null, List.of());
+        RunnerConfig runnerConfig = RunnerConfig.defaults();
 
-        SuiteSpec defaultReportsSuite = new SuiteSpec(null, null, List.of("test"), null, List.of(expectedModuleA));
+        SuiteSpec defaultReportsSuite = new SuiteSpec(
+                "unit", SuiteSpec.Source.BASE, false, List.of(), null, null, null, "files", null,
+                List.of("test"), null, List.of(expectedModuleA), null);
         SuiteRun defaultRes = runner.runSuite(
-                SuiteRun.Phase.EVAL_SHIFT_LEFT,
+                SuiteRun.Stage.EVAL,
                 projectDir,
                 defaultReportsSuite,
                 List.of(),
-                new RepoEntry(tempDir, null, fakeMvn.toString()),
-                null,
+                repoEntry,
+                runnerConfig,
                 tempDir.resolve("maven-default.log"));
         assertEquals(SuiteRun.Status.INCOMPLETE, defaultRes.status());
 
         SuiteSpec explicitModuleASuite = new SuiteSpec(
-                null,
-                null,
+                "unit", SuiteSpec.Source.BASE, false, List.of(), null, null, null, "files", null,
                 List.of("test"),
                 List.of(new ReportSource("module-a", "surefire", SurefireXmlParser.ID, "**/target/surefire-reports/TEST-*.xml")),
-                List.of(expectedModuleA));
+                List.of(expectedModuleA),
+                null);
         SuiteRun explicitRes = runner.runSuite(
-                SuiteRun.Phase.EVAL_SHIFT_LEFT,
+                SuiteRun.Stage.EVAL,
                 projectDir,
                 explicitModuleASuite,
                 List.of(),
-                new RepoEntry(tempDir, null, fakeMvn.toString()),
-                null,
+                repoEntry,
+                runnerConfig,
                 tempDir.resolve("maven-explicit.log"));
         assertEquals(SuiteRun.Status.NO_TESTS, explicitRes.status());
     }
 
     @Test
-    void classifiesNonZeroMavenExitWithoutXmlAsBuildErrorEvenWithExpectedTests(@TempDir Path tempDir) throws Exception {
-        Path projectDir = tempDir.resolve("broken");
+    void distinguishesMainCompileFailureInMultiModuleReactorFromTestCompileFailure(@TempDir Path tempDir)
+            throws Exception {
+        Path projectDir = tempDir.resolve("reactor");
         Files.createDirectories(projectDir);
-        Path fakeMvn = createFakeFailingMaven(tempDir);
+        // Модуль A прошёл :testCompile, но модуль B упал на :compile — это BUILD_ERROR, а не TEST_COMPILE_ERROR.
+        Path fakeMainCompileFail = createFakeMavenWithLog(tempDir, "main-fail", 1, """
+                [INFO] --- compiler:3.14.0:testCompile (default-testCompile) @ module-a ---
+                [INFO] --- compiler:3.14.0:compile (default-compile) @ module-b ---
+                [ERROR] COMPILATION ERROR :
+                [ERROR] Failed to execute goal org.apache.maven.plugins:maven-compiler-plugin:3.14.0:compile (default-compile) on project module-b: Compilation failure
+                """);
+        Path fakeKotlinTestCompileFail = createFakeMavenWithLog(tempDir, "kotlin-test-fail", 1, """
+                [ERROR] Failed to execute goal org.jetbrains.kotlin:kotlin-maven-plugin:2.1.0:test-compile (test-compile) on project module-b: Compilation failure
+                """);
 
         MavenRunner runner = new MavenRunner(new ProcessExecutor(), Map.of(SurefireXmlParser.ID, new SurefireXmlParser()));
         SuiteSpec suite = new SuiteSpec(
-                null,
-                null,
-                List.of("test"),
-                null,
-                List.of(new TestId(".", "surefire", "ru.demo.ShiftLeft#run")));
+                "unit", SuiteSpec.Source.BASE, false, List.of(), null, null, null, "files", null,
+                List.of("test"), null, List.of(), null);
 
-        SuiteRun result = runner.runSuite(
-                SuiteRun.Phase.PREFLIGHT_SHIFT_LEFT,
+        SuiteRun mainFail = runner.runSuite(
+                SuiteRun.Stage.EVAL,
                 projectDir,
                 suite,
                 List.of(),
-                new RepoEntry(tempDir, null, fakeMvn.toString()),
-                null,
-                tempDir.resolve("maven-fail.log"));
+                new RepoEntry(tempDir, null, fakeMainCompileFail.toString(), null, List.of()),
+                RunnerConfig.defaults(),
+                tempDir.resolve("main-fail.log"));
+        assertEquals(SuiteRun.Status.BUILD_ERROR, mainFail.status());
 
-        assertEquals(SuiteRun.Status.BUILD_ERROR, result.status());
+        SuiteRun kotlinTestFail = runner.runSuite(
+                SuiteRun.Stage.EVAL,
+                projectDir,
+                suite,
+                List.of(),
+                new RepoEntry(tempDir, null, fakeKotlinTestCompileFail.toString(), null, List.of()),
+                RunnerConfig.defaults(),
+                tempDir.resolve("kotlin-test-fail.log"));
+        assertEquals(SuiteRun.Status.TEST_COMPILE_ERROR, kotlinTestFail.status());
     }
 
     private static Path createFakeMavenWritingModuleBXml(Path dir) throws Exception {
@@ -106,22 +124,16 @@ final class MavenRunnerTest {
         return script;
     }
 
-    private static Path createFakeFailingMaven(Path dir) throws Exception {
+    private static Path createFakeMavenWithLog(Path dir, String name, int exitCode, String log) throws Exception {
+        Path logFile = dir.resolve(name + "-out.txt");
+        Files.writeString(logFile, log);
         if (ProcessExecutor.isWindows()) {
-            Path script = dir.resolve("fake-mvn-fail.cmd");
-            Files.writeString(script, """
-                    @echo off
-                    echo [ERROR] Could not resolve dependencies
-                    exit /b 1
-                    """);
+            Path script = dir.resolve("fake-mvn-" + name + ".cmd");
+            Files.writeString(script, "@echo off\ntype \"" + logFile + "\"\nexit /b " + exitCode + "\n");
             return script;
         }
-        Path script = dir.resolve("fake-mvn-fail.sh");
-        Files.writeString(script, """
-                #!/bin/sh
-                echo '[ERROR] Could not resolve dependencies'
-                exit 1
-                """);
+        Path script = dir.resolve("fake-mvn-" + name + ".sh");
+        Files.writeString(script, "#!/bin/sh\ncat '" + logFile + "'\nexit " + exitCode + "\n");
         script.toFile().setExecutable(true);
         return script;
     }

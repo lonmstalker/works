@@ -2,6 +2,10 @@
   "runnerPrivateRoot": "./work/private",
   "agentRoot": "./work/agent",
   "evalRoot": "./work/eval",
+  "mavenSettings": null,
+  "mavenPassThroughEnv": [],
+  "extraMavenArgs": [],
+  "mavenTimeoutMinutes": 15,
   "repos": {
     "orders-service": {
       "mirrorPath": "/path/to/local/mirror/orders-service"

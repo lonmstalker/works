@@ -5,7 +5,9 @@ import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import javax.xml.XMLConstants;
 import javax.xml.stream.XMLInputFactory;
 import javax.xml.stream.XMLStreamConstants;
@@ -13,7 +15,7 @@ import javax.xml.stream.XMLStreamException;
 import javax.xml.stream.XMLStreamReader;
 import org.jspecify.annotations.Nullable;
 import ru.bench.contract.ReportSource;
-import ru.bench.contract.TestId;
+import ru.bench.contract.Strings;
 import ru.bench.runner.model.TestRow;
 import ru.bench.runner.spi.TestReportParser;
 
@@ -49,6 +51,7 @@ public final class SurefireXmlParser implements TestReportParser {
         try (InputStream in = Files.newInputStream(reportFile)) {
             XMLStreamReader reader = xmlFactory.createXMLStreamReader(in);
             String suiteName = "";
+            Map<String, Integer> seenScenarios = new HashMap<>();
 
             while (reader.hasNext()) {
                 int event = reader.next();
@@ -59,7 +62,7 @@ public final class SurefireXmlParser implements TestReportParser {
                 if ("testsuite".equals(tag)) {
                     suiteName = nonNull(reader.getAttributeValue(null, "name"));
                 } else if ("testcase".equals(tag)) {
-                    rows.add(parseTestCase(reader, source, suiteName));
+                    rows.add(parseTestCase(reader, source, suiteName, seenScenarios));
                 }
             }
             reader.close();
@@ -69,7 +72,8 @@ public final class SurefireXmlParser implements TestReportParser {
         return rows;
     }
 
-    private TestRow parseTestCase(XMLStreamReader reader, ReportSource source, String suiteName)
+    private TestRow parseTestCase(
+            XMLStreamReader reader, ReportSource source, String suiteName, Map<String, Integer> seenScenarios)
             throws XMLStreamException {
         String className = nonNull(reader.getAttributeValue(null, "classname"));
         if (className.isBlank()) {
@@ -78,9 +82,15 @@ public final class SurefireXmlParser implements TestReportParser {
         String rawName = nonNull(reader.getAttributeValue(null, "name"));
         double durationSec = parseDouble(reader.getAttributeValue(null, "time"));
 
-        boolean isContainerLevel = rawName.isBlank() || rawName.equals(className);
-        String scenario = isContainerLevel ? className : className + "#" + stripEmptyParens(rawName);
-        String displayName = isContainerLevel ? className + " (container)" : className + "#" + rawName;
+        boolean isContainerLevel = rawName.isBlank()
+                || rawName.equals(className)
+                || (!suiteName.isBlank() && rawName.equals(suiteName));
+        String baseScenario = isContainerLevel ? className : className + "#" + stripEmptyParens(rawName);
+        int occurrence = seenScenarios.merge(baseScenario, 1, Integer::sum);
+        String scenario = occurrence == 1 ? baseScenario : baseScenario + "[#" + occurrence + "]";
+        String displayName = isContainerLevel
+                ? className + " (container)"
+                : (occurrence == 1 ? className + "#" + rawName : className + "#" + rawName + " [#" + occurrence + "]");
 
         TestRow.Status primaryStatus = TestRow.Status.PASSED;
         boolean sawFlaky = false;
@@ -136,7 +146,7 @@ public final class SurefireXmlParser implements TestReportParser {
         }
 
         return new TestRow(
-                new TestId(source.module(), source.execution(), scenario),
+                Strings.formatTestId(source.module(), scenario),
                 displayName,
                 primaryStatus,
                 durationSec,
@@ -145,9 +155,9 @@ public final class SurefireXmlParser implements TestReportParser {
 
     private TestRow.Attempt readFailureElement(XMLStreamReader reader, String tagName, TestRow.Status status)
             throws XMLStreamException {
-        String type = trimToNull(reader.getAttributeValue(null, "type"));
-        String message = trimToNull(reader.getAttributeValue(null, "message"));
-        String stack = trimToNull(readElementText(reader, tagName));
+        String type = Strings.normalizeBlank(reader.getAttributeValue(null, "type"));
+        String message = Strings.normalizeBlank(reader.getAttributeValue(null, "message"));
+        String stack = Strings.normalizeBlank(readElementText(reader, tagName));
         if (message == null && stack != null) {
             int nl = stack.indexOf('\n');
             message = nl > 0 ? stack.substring(0, nl).trim() : stack;
@@ -190,19 +200,11 @@ public final class SurefireXmlParser implements TestReportParser {
     }
 
     private static String nonNull(@Nullable String value) {
-        return value == null ? "" : value.trim();
-    }
-
-    private static @Nullable String trimToNull(@Nullable String value) {
-        if (value == null) {
-            return null;
-        }
-        String trimmed = value.trim();
-        return trimmed.isEmpty() ? null : trimmed;
+        return Strings.defaultIfBlank(value, "");
     }
 
     private static @Nullable String firstNonBlank(@Nullable String a, @Nullable String b) {
-        String cleanA = trimToNull(a);
-        return cleanA != null ? cleanA : trimToNull(b);
+        String cleanA = Strings.normalizeBlank(a);
+        return cleanA != null ? cleanA : Strings.normalizeBlank(b);
     }
 }

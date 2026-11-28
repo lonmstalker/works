@@ -1,38 +1,36 @@
 package ru.bench.runner.sandbox;
 
 import java.io.IOException;
-import java.nio.file.FileSystem;
-import java.nio.file.FileSystems;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.PathMatcher;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
-import java.util.ArrayList;
-import java.util.List;
+import java.util.Collection;
 import java.util.Set;
 
 /**
  * Безопасные файловые операции с учётом Windows (ретраи удаления при блокировке файлов,
- * защита от симлинков, проверка выхода за пределы каталога и перенос только реальной дельты кандидата).
+ * защита от симлинков, проверка выхода за пределы каталога, перенос всех правок кандидата
+ * и восстановление доверенных тестовых путей поверх кода кандидата).
  */
 public final class FileOps {
 
+    public static final Set<String> IGNORED_WORKTREE_DIRS = Set.of(".git", "target", ".gigacode");
+
     private static final int DELETE_RETRIES = 5;
     private static final long DELETE_RETRY_SLEEP_MS = 150L;
-    private static final Set<String> IGNORED_SOLUTION_DIRS = Set.of(".git", "target", ".gigacode");
 
     @FunctionalInterface
-    private interface AllowedFileConsumer {
+    private interface RelativeFileConsumer {
         void accept(Path relative, Path file) throws IOException;
     }
 
     private FileOps() {}
 
     public static void deleteRecursively(Path root) throws IOException {
-        if (!Files.exists(root)) {
+        if (!Files.exists(root) && !Files.isSymbolicLink(root)) {
             return;
         }
         IOException lastError = null;
@@ -56,6 +54,10 @@ public final class FileOps {
     }
 
     private static void deleteOnce(Path root) throws IOException {
+        if (Files.isSymbolicLink(root)) {
+            Files.deleteIfExists(root);
+            return;
+        }
         Files.walkFileTree(root, new SimpleFileVisitor<>() {
             @Override
             public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
@@ -117,27 +119,23 @@ public final class FileOps {
     }
 
     /**
-     * Вычисляет реальную дельту кандидата относительно publicBase (только добавления, правки и удаления)
-     * в пределах solutionPaths и применяет её к evalTree.
+     * Переносит ВСЕ реальные изменения кандидата относительно publicBase (включая pom.xml, миграции,
+     * ресурсы и исходники), пропуская служебные директории (.git, target, .gigacode) и симлинки.
+     * Целевые тесты защищаются отдельно — доверенные файлы тестов накатываются поверх evalTree после этого шага.
      */
-    public static void syncAllowedSolutionChanges(
-            Path publicBase,
-            Path candidateRepo,
-            Path evalTree,
-            List<String> solutionPathGlobs) throws IOException {
-        List<PathMatcher> matchers = compileMatchers(solutionPathGlobs);
+    public static void syncAllCandidateChanges(Path publicBase, Path candidateRepo, Path evalTree) throws IOException {
         Path normBase = publicBase.toRealPath();
         Path normCandidate = candidateRepo.toRealPath();
         Path normEval = evalTree.toAbsolutePath().normalize();
 
-        walkAllowedFiles(normBase, matchers, (relative, baseFile) -> {
+        walkWorktreeFiles(normBase, (relative, baseFile) -> {
             Path candidatePath = normCandidate.resolve(relative);
-            if (!Files.isRegularFile(candidatePath)) {
+            if (!Files.isRegularFile(candidatePath) || Files.isSymbolicLink(candidatePath)) {
                 Files.deleteIfExists(resolveFsRelativeSafe(normEval, relative));
             }
         });
 
-        walkAllowedFiles(normCandidate, matchers, (relative, candidateFile) -> {
+        walkWorktreeFiles(normCandidate, (relative, candidateFile) -> {
             Path baseFile = normBase.resolve(relative);
             boolean changed = !Files.isRegularFile(baseFile) || Files.mismatch(baseFile, candidateFile) != -1L;
             if (changed) {
@@ -152,6 +150,25 @@ public final class FileOps {
         });
     }
 
+    /**
+     * Восстанавливает указанные относительные пути (файлы или каталоги) из доверенного sourceTree в targetTree,
+     * полностью заменяя любые попытки кандидата изменить или дописать файлы в этих путях.
+     */
+    public static void restoreTrustedPaths(Path sourceTree, Path targetTree, Collection<String> relativePaths)
+            throws IOException {
+        for (String rel : relativePaths) {
+            Path src = resolveSafe(sourceTree, rel);
+            Path dst = resolveSafe(targetTree, rel);
+            deleteRecursively(dst);
+            if (Files.isDirectory(src)) {
+                copyTree(src, dst, Set.of(".git"));
+            } else if (Files.isRegularFile(src) && !Files.isSymbolicLink(src)) {
+                Files.createDirectories(dst.getParent());
+                Files.copy(src, dst, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.COPY_ATTRIBUTES);
+            }
+        }
+    }
+
     public static Path resolveSafe(Path root, String relativePath) {
         Path normalizedRoot = root.toAbsolutePath().normalize();
         Path resolved = normalizedRoot.resolve(relativePath.replace('\\', '/')).normalize();
@@ -161,13 +178,12 @@ public final class FileOps {
         return resolved;
     }
 
-    private static void walkAllowedFiles(
-            Path root, List<PathMatcher> matchers, AllowedFileConsumer consumer) throws IOException {
+    private static void walkWorktreeFiles(Path root, RelativeFileConsumer consumer) throws IOException {
         Files.walkFileTree(root, new SimpleFileVisitor<>() {
             @Override
             public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
                 if (!dir.equals(root)
-                        && (attrs.isSymbolicLink() || IGNORED_SOLUTION_DIRS.contains(dir.getFileName().toString()))) {
+                        && (attrs.isSymbolicLink() || IGNORED_WORKTREE_DIRS.contains(dir.getFileName().toString()))) {
                     return FileVisitResult.SKIP_SUBTREE;
                 }
                 return FileVisitResult.CONTINUE;
@@ -179,7 +195,7 @@ public final class FileOps {
                     return FileVisitResult.CONTINUE;
                 }
                 Path relative = root.relativize(file);
-                if (!hasBackslashSegment(relative) && matchesAny(relative, matchers)) {
+                if (!hasBackslashSegment(relative)) {
                     consumer.accept(relative, file);
                 }
                 return FileVisitResult.CONTINUE;
@@ -201,28 +217,6 @@ public final class FileOps {
     private static boolean hasBackslashSegment(Path relative) {
         for (Path part : relative) {
             if (part.toString().contains("\\")) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static List<PathMatcher> compileMatchers(List<String> globs) {
-        FileSystem fs = FileSystems.getDefault();
-        List<PathMatcher> result = new ArrayList<>(globs.size());
-        for (String glob : globs) {
-            String norm = glob.replace('\\', '/');
-            result.add(fs.getPathMatcher("glob:" + norm));
-            if (norm.startsWith("**/")) {
-                result.add(fs.getPathMatcher("glob:" + norm.substring(3)));
-            }
-        }
-        return result;
-    }
-
-    private static boolean matchesAny(Path relative, List<PathMatcher> matchers) {
-        for (PathMatcher matcher : matchers) {
-            if (matcher.matches(relative)) {
                 return true;
             }
         }

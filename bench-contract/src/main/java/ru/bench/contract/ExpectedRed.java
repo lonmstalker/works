@@ -1,27 +1,19 @@
 package ru.bench.contract;
 
-import java.util.Objects;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Ожидаемое падение shift-left теста на базовом коммите ДО запуска агента.
- * Помогает отличить предметный красный тест от инфраструктурного сбоя.
+ * Ожидаемое падение теста на базовом коммите ДО запуска агента (Preflight).
+ * Формат поля test: "ru.demo.FooTest#bar" или "module::ru.demo.FooTest#bar" для многомодульного проекта.
  */
 public record ExpectedRed(
-        TestId test,
+        String test,
         @Nullable String errorType,
         @Nullable String messageContains) {
 
     public ExpectedRed {
-        Objects.requireNonNull(test, "test не должен быть null");
-        errorType = normalizeBlank(errorType);
-        messageContains = normalizeBlank(messageContains);
-    }
-
-    private static @Nullable String normalizeBlank(@Nullable String value) {
-        if (value == null || value.isBlank()) {
-            return null;
-        }
-        return value.trim();
+        test = Strings.normalizeTestId(test, "baselineRed.test");
+        errorType = Strings.normalizeBlank(errorType);
+        messageContains = Strings.normalizeBlank(messageContains);
     }
 }

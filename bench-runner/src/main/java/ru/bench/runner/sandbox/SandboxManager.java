@@ -54,7 +54,7 @@ public final class SandboxManager {
                 new AgentRun.TraceCoverage(AgentRun.Availability.UNAVAILABLE, AgentRun.Availability.UNAVAILABLE)
         };
         Exception[] exchangeError = {null};
-        Thread exchangeThread = Thread.ofVirtual().start(() -> {
+        Thread exchangeThread = ProcessExecutor.startDaemon("agent-exchange", () -> {
             try {
                 coverageHolder[0] = provider.exchange(task, io, trace);
             } catch (Exception ex) {
@@ -130,7 +130,11 @@ public final class SandboxManager {
         result.put("GIT_TERMINAL_PROMPT", "0");
 
         if (agentMavenRepoLocal != null) {
-            result.put("MAVEN_OPTS", "-Dmaven.repo.local=" + agentMavenRepoLocal);
+            String repoStr = agentMavenRepoLocal.toString();
+            String repoOpt = repoStr.contains(" ")
+                    ? "\"-Dmaven.repo.local=" + repoStr + "\""
+                    : "-Dmaven.repo.local=" + repoStr;
+            result.put("MAVEN_OPTS", repoOpt);
         }
         return result;
     }

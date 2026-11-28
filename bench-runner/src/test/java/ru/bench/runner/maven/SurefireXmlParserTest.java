@@ -47,15 +47,15 @@ final class SurefireXmlParserTest {
 
         assertEquals(7, rows.size());
         assertEquals(TestRow.Status.PASSED, rows.get(0).status());
-        assertEquals("ru.demo.OrderTest#passesNormally", rows.get(0).id().scenario());
+        assertEquals("orders::ru.demo.OrderTest#passesNormally", rows.get(0).id());
         assertEquals(TestRow.Status.FAILED, rows.get(1).status());
-        assertEquals("Expected 200 but got 500", rows.get(1).attempts().getFirst().message());
+        assertEquals("Expected 200 but got 500", rows.get(1).attempts().get(0).message());
         assertEquals(TestRow.Status.FLAKY, rows.get(2).status());
         assertEquals(2, rows.get(2).attempts().size());
         assertEquals(TestRow.Status.SKIPPED, rows.get(3).status());
         assertEquals(TestRow.Status.CONTAINER_ERROR, rows.get(4).status());
-        assertEquals("ru.demo.OrderTest#paramCase(int)[1]", rows.get(5).id().scenario());
-        assertEquals("ru.demo.OrderTest#paramCase(int)[2]", rows.get(6).id().scenario());
+        assertEquals("orders::ru.demo.OrderTest#paramCase(int)[1]", rows.get(5).id());
+        assertEquals("orders::ru.demo.OrderTest#paramCase(int)[2]", rows.get(6).id());
     }
 
     @Test
@@ -69,5 +69,25 @@ final class SurefireXmlParserTest {
 
         IOException ex = assertThrows(IOException.class, () -> parser.read(source, xml));
         assertTrue(ex.getMessage().contains("Ошибка разбора Surefire XML"));
+    }
+
+    @Test
+    void disambiguatesDuplicateTestcaseNamesInSameSuite(@TempDir Path tempDir) throws IOException {
+        Path xml = tempDir.resolve("TEST-Dup.xml");
+        Files.writeString(xml, """
+                <?xml version="1.0" encoding="UTF-8"?>
+                <testsuite name="ru.demo.DupTest" tests="2">
+                  <testcase classname="ru.demo.DupTest" name="sameName" time="0.01"/>
+                  <testcase classname="ru.demo.DupTest" name="sameName" time="0.02">
+                    <failure type="AssertionError" message="second failed">stack</failure>
+                  </testcase>
+                </testsuite>
+                """);
+
+        var rows = parser.read(source, xml);
+        assertEquals(2, rows.size());
+        assertEquals("orders::ru.demo.DupTest#sameName", rows.get(0).id());
+        assertEquals("orders::ru.demo.DupTest#sameName[#2]", rows.get(1).id());
+        assertEquals(TestRow.Status.FAILED, rows.get(1).status());
     }
 }

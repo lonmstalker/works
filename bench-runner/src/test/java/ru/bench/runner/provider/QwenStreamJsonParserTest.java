@@ -38,8 +38,8 @@ final class QwenStreamJsonParserTest {
                 ]}}""";
         List<QwenStreamJsonParser.ParsedEvent> results = parser.parseLine(resultLine);
         assertEquals(1, results.size());
-        assertEquals(TraceEvent.Kind.TOOL_RESULT, results.getFirst().kind());
-        assertEquals("t-1", results.getFirst().callId());
+        assertEquals(TraceEvent.Kind.TOOL_RESULT, results.get(0).kind());
+        assertEquals("t-1", results.get(0).callId());
     }
 
     @Test

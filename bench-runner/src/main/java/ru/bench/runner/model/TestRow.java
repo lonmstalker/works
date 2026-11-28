@@ -2,13 +2,13 @@ package ru.bench.runner.model;
 
 import java.util.List;
 import org.jspecify.annotations.Nullable;
-import ru.bench.contract.TestId;
 
 /**
  * Результат одного тестового сценария (включая все попытки и ошибки) для отчёта.
+ * Поле id имеет строковый формат "ru.demo.FooTest#bar" или "module::ru.demo.FooTest#bar".
  */
 public record TestRow(
-        TestId id,
+        String id,
         String displayName,
         Status status,
         double durationSec,

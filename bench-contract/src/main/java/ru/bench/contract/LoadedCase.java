@@ -16,18 +16,11 @@ public record LoadedCase(Path caseDir, CaseSpec spec) {
         Objects.requireNonNull(spec, "spec не должен быть null");
     }
 
-    public @Nullable Path shiftLeftAssets() {
-        if (spec.shiftLeft() == null || spec.shiftLeft().assetsDir() == null) {
+    public @Nullable Path suiteAssets(SuiteSpec suite) {
+        if (suite.assetsDir() == null) {
             return null;
         }
-        return resolveInsideCase(spec.shiftLeft().assetsDir());
-    }
-
-    public @Nullable Path unitAssets() {
-        if (spec.unit() == null || spec.unit().assetsDir() == null) {
-            return null;
-        }
-        return resolveInsideCase(spec.unit().assetsDir());
+        return resolveInsideCase(suite.assetsDir());
     }
 
     private Path resolveInsideCase(String relative) {

@@ -5,6 +5,8 @@ import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.jspecify.annotations.Nullable;
+import ru.bench.contract.Strings;
+import ru.bench.runner.sandbox.ProcessExecutor;
 
 /**
  * Раскрывает пути с тильдой (~) и переменными окружения (${GIGACODE_HOME}) на Windows и Linux.
@@ -17,10 +19,11 @@ public final class PathResolver {
     private PathResolver() {}
 
     public static @Nullable Path resolveOptional(@Nullable String raw, Map<String, String> env, String userHome) {
-        if (raw == null || raw.isBlank()) {
+        String clean = Strings.normalizeBlank(raw);
+        if (clean == null) {
             return null;
         }
-        String expanded = expandEnvVars(raw.trim(), env);
+        String expanded = expandEnvVars(clean, env);
         if (expanded.equals("~")) {
             return Path.of(userHome).toAbsolutePath().normalize();
         }
@@ -35,8 +38,8 @@ public final class PathResolver {
         StringBuilder sb = new StringBuilder();
         while (matcher.find()) {
             String key = matcher.group(1);
-            String value = findIgnoreCase(env, key);
-            if (value == null || value.isBlank()) {
+            String value = ProcessExecutor.findEnvIgnoreCase(env, key);
+            if (value == null) {
                 throw new IllegalArgumentException(
                         "Переменная окружения '" + key + "' в пути '" + input + "' не задана");
             }
@@ -44,18 +47,5 @@ public final class PathResolver {
         }
         matcher.appendTail(sb);
         return sb.toString();
-    }
-
-    private static @Nullable String findIgnoreCase(Map<String, String> env, String key) {
-        String direct = env.get(key);
-        if (direct != null) {
-            return direct;
-        }
-        for (Map.Entry<String, String> entry : env.entrySet()) {
-            if (entry.getKey().equalsIgnoreCase(key)) {
-                return entry.getValue();
-            }
-        }
-        return null;
     }
 }

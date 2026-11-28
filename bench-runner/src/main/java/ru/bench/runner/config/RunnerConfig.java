@@ -11,12 +11,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import org.jspecify.annotations.Nullable;
+import ru.bench.contract.Strings;
 
 /**
  * Конфигурация установки раннера.
  *
- * Настройки конкретных провайдеров (пути домашних директорий, пермишшны, MCP-конфиги, флаги CLI)
- * живут в карте providers.&lt;providerId&gt; — у каждого провайдера своя схема и свой формат конфига.
+ * Может не передаваться вовсе (тогда используются дефолтные папки ./work/*, а репозитории
+ * клонируются автоматически по repoUrl из case.json). Настройки провайдеров живут в providers.&lt;id&gt;.
  */
 public record RunnerConfig(
         Path runnerPrivateRoot,
@@ -24,10 +25,16 @@ public record RunnerConfig(
         Path evalRoot,
         @Nullable Path mavenRepoLocal,
         @Nullable Path agentMavenRepoLocal,
+        @Nullable Path mavenSettings,
+        List<String> mavenPassThroughEnv,
+        List<String> extraMavenArgs,
+        @Nullable Integer mavenTimeoutMinutes,
         String gitExecutable,
         List<String> deniedShellPatterns,
         Map<String, RepoEntry> repos,
         Map<String, JsonNode> providers) {
+
+    public static final int DEFAULT_MAVEN_TIMEOUT_MINUTES = 15;
 
     public RunnerConfig {
         runnerPrivateRoot = normalizeRequired(runnerPrivateRoot, "runnerPrivateRoot");
@@ -35,7 +42,13 @@ public record RunnerConfig(
         evalRoot = normalizeRequired(evalRoot, "evalRoot");
         mavenRepoLocal = mavenRepoLocal == null ? null : mavenRepoLocal.toAbsolutePath().normalize();
         agentMavenRepoLocal = agentMavenRepoLocal == null ? null : agentMavenRepoLocal.toAbsolutePath().normalize();
-        gitExecutable = (gitExecutable == null || gitExecutable.isBlank()) ? "git" : gitExecutable.trim();
+        mavenSettings = mavenSettings == null ? null : mavenSettings.toAbsolutePath().normalize();
+        mavenPassThroughEnv = mavenPassThroughEnv == null ? List.of() : List.copyOf(mavenPassThroughEnv);
+        extraMavenArgs = extraMavenArgs == null ? List.of() : List.copyOf(extraMavenArgs);
+        mavenTimeoutMinutes = (mavenTimeoutMinutes == null || mavenTimeoutMinutes <= 0)
+                ? DEFAULT_MAVEN_TIMEOUT_MINUTES
+                : mavenTimeoutMinutes;
+        gitExecutable = Strings.defaultIfBlank(gitExecutable, "git");
         deniedShellPatterns = (deniedShellPatterns == null || deniedShellPatterns.isEmpty())
                 ? List.of("rm -rf", "sudo")
                 : List.copyOf(deniedShellPatterns);
@@ -43,12 +56,29 @@ public record RunnerConfig(
         providers = providers == null ? Map.of() : Map.copyOf(providers);
     }
 
-    public RepoEntry requireRepo(String repoId) {
-        RepoEntry entry = repos.get(repoId);
-        if (entry == null) {
-            throw new IllegalArgumentException("Репозиторий '" + repoId + "' не зарегистрирован в runner-config.json");
-        }
-        return entry;
+    public static RunnerConfig defaults() {
+        return new RunnerConfig(
+                Path.of("work/private"),
+                Path.of("work/agent"),
+                Path.of("work/eval"),
+                null,
+                null,
+                null,
+                List.of(),
+                List.of(),
+                DEFAULT_MAVEN_TIMEOUT_MINUTES,
+                "git",
+                List.of("rm -rf", "sudo"),
+                Map.of(),
+                Map.of());
+    }
+
+    public int effectiveMavenTimeoutMinutes() {
+        return mavenTimeoutMinutes == null ? DEFAULT_MAVEN_TIMEOUT_MINUTES : mavenTimeoutMinutes;
+    }
+
+    public @Nullable RepoEntry findRepo(@Nullable String repoId) {
+        return repoId == null ? null : repos.get(repoId);
     }
 
     public @Nullable JsonNode providerConfig(String providerId) {
@@ -62,7 +92,8 @@ public record RunnerConfig(
         }
         ObjectMapper mapper = new ObjectMapper()
                 .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
-                .enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
+                .enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+                .enable(DeserializationFeature.FAIL_ON_NULL_FOR_PRIMITIVES);
         return mapper.readValue(normalized.toFile(), RunnerConfig.class);
     }
 

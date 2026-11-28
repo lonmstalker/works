@@ -10,7 +10,7 @@
     <packaging>pom</packaging>
 
     <name>Bench Agent Parent</name>
-    <description>Корпоративный бенчмарк агентов-разработчиков (Java 25, Windows и Linux)</description>
+    <description>Корпоративный бенчмарк агентов-разработчиков (Java 17, Windows и Linux)</description>
 
     <modules>
         <module>bench-contract</module>
@@ -21,7 +21,7 @@
     <properties>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
-        <maven.compiler.release>25</maven.compiler.release>
+        <maven.compiler.release>17</maven.compiler.release>
 
         <jackson.version>2.18.3</jackson.version>
         <picocli.version>4.7.7</picocli.version>

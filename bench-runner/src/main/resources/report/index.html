@@ -91,6 +91,8 @@
   .b-warn { background: var(--amber-bg); color: var(--amber); }
   .b-info { background: var(--blue-bg); color: var(--blue); }
 
+  .suite-pill { margin-bottom: 6px; }
+  .suite-pill:last-child { margin-bottom: 0; }
   .detail-box { padding: 14px 8px; }
   .tabs { display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; }
   .tab-btn {
@@ -150,7 +152,7 @@
 <body>
 <div class="wrap">
   <h1>Отчёт бенчмарка агентов</h1>
-  <p class="subtitle" id="meta-line">Нажми на любую задачу в таблице, чтобы раскрыть тесты, ошибки и шаги агента.</p>
+  <p class="subtitle" id="meta-line">Нажми на любую задачу в таблице, чтобы раскрыть наборы тестов, ошибки, трейс и diff.</p>
 
   <div class="kpis" id="kpi-grid"></div>
 
@@ -159,9 +161,8 @@
       <tr>
         <th>Кейс</th>
         <th>Репозиторий</th>
-        <th>До агента (shift-left)</th>
-        <th>Shift-left после</th>
-        <th>Unit после</th>
+        <th>До агента (Preflight)</th>
+        <th>После / Эталон</th>
         <th>Время</th>
         <th>Итог</th>
       </tr>
@@ -194,21 +195,21 @@
     return (ms / 1000).toFixed(1) + 's';
   }
 
-  function findSuite(run, phase) {
-    return (run.suites || []).find(s => s.phase === phase) || null;
+  function renderSuitesCell(suites) {
+    if (!suites.length) return el('span', 'muted', '—');
+    const wrap = el('div');
+    suites.forEach(suite => {
+      const tests = suite.tests || [];
+      const passed = tests.filter(t => t.status === 'PASSED').length;
+      const pill = el('div', 'suite-pill');
+      pill.appendChild(el('span', 'mono', suite.suiteName + ' '));
+      pill.appendChild(el('span', 'badge ' + statusClass(suite.status), suite.status));
+      pill.appendChild(el('div', 'muted', passed + ' / ' + tests.length + ' тестов'));
+      wrap.appendChild(pill);
+    });
+    return wrap;
   }
 
-  function formatSuiteCell(suite) {
-    if (!suite) return el('span', 'muted', '—');
-    const tests = suite.tests || [];
-    const passed = tests.filter(t => t.status === 'PASSED').length;
-    const box = el('div');
-    box.appendChild(el('span', 'badge ' + statusClass(suite.status), suite.status));
-    box.appendChild(el('div', 'muted', passed + ' / ' + tests.length + ' тестов'));
-    return box;
-  }
-
-  // KPIs
   const total = cases.length;
   const passed = cases.filter(c => c.run.status === 'PASSED').length;
   const failed = cases.filter(c => c.run.status === 'FAILED' || c.run.status === 'AGENT_ERROR').length;
@@ -218,7 +219,7 @@
 
   const kpiGrid = document.getElementById('kpi-grid');
   [
-    ['Решено', passed + ' / ' + total, passed === total && total > 0 ? 'ok' : ''],
+    ['Пройдено', passed + ' / ' + total, passed === total && total > 0 ? 'ok' : ''],
     ['Провалено', String(failed), failed > 0 ? 'bad' : 'ok'],
     ['Ошибки прогона', String(errors), errors > 0 ? 'bad' : 'ok'],
     ['Пропущено (baseline)', String(skipped), skipped > 0 ? 'warn' : ''],
@@ -231,23 +232,29 @@
   });
 
   const tbody = document.getElementById('cases-body');
-  cases.forEach((item, idx) => {
+  cases.forEach((item) => {
     const run = item.run;
+    const allSuites = run.suites || [];
+    const preflightSuites = allSuites.filter(s => s.stage === 'PREFLIGHT');
+    const afterSuites = allSuites.filter(s => s.stage === 'EVAL' || s.stage === 'VALIDATE_SOLUTION');
+
     const tr = el('tr', 'case-row');
     tr.appendChild(el('td', 'mono', run.jiraKey));
-    tr.appendChild(el('td', 'mono muted', run.repoId));
+
+    const tdRepo = el('td');
+    tdRepo.appendChild(el('div', 'mono', run.repoLabel || 'unknown'));
+    if (run.branch) {
+      tdRepo.appendChild(el('div', 'muted mono', run.branch));
+    }
+    tr.appendChild(tdRepo);
 
     const tdPre = el('td');
-    tdPre.appendChild(formatSuiteCell(findSuite(run, 'PREFLIGHT_SHIFT_LEFT')));
+    tdPre.appendChild(renderSuitesCell(preflightSuites));
     tr.appendChild(tdPre);
 
-    const tdSl = el('td');
-    tdSl.appendChild(formatSuiteCell(findSuite(run, 'EVAL_SHIFT_LEFT')));
-    tr.appendChild(tdSl);
-
-    const tdUnit = el('td');
-    tdUnit.appendChild(formatSuiteCell(findSuite(run, 'EVAL_UNIT')));
-    tr.appendChild(tdUnit);
+    const tdAfter = el('td');
+    tdAfter.appendChild(renderSuitesCell(afterSuites));
+    tr.appendChild(tdAfter);
 
     tr.appendChild(el('td', 'mono', formatDuration(run.durationMs || 0)));
 
@@ -257,8 +264,8 @@
 
     const detailTr = el('tr', 'detail-row');
     const detailTd = el('td');
-    detailTd.colSpan = 7;
-    detailTd.appendChild(buildDetailView(item, idx));
+    detailTd.colSpan = 6;
+    detailTd.appendChild(buildDetailView(item));
     detailTr.appendChild(detailTd);
 
     tr.addEventListener('click', () => detailTr.classList.toggle('open'));
@@ -266,9 +273,13 @@
     tbody.appendChild(detailTr);
   });
 
-  function buildDetailView(item, idx) {
+  function buildDetailView(item) {
     const run = item.run;
     const box = el('div', 'detail-box');
+    const commitMeta = 'base: ' + (run.baseCommit || '—')
+      + (run.solutionCommit ? ' · solution: ' + run.solutionCommit : '')
+      + ' · режим: ' + run.providerId;
+    box.appendChild(el('p', 'mono muted', commitMeta));
     if (run.summaryNote) {
       box.appendChild(el('p', 'muted', run.summaryNote));
     }
@@ -276,7 +287,7 @@
     const tabs = el('div', 'tabs');
     const panels = [];
     const tabDefs = [
-      ['tests', 'Тесты (' + (run.suites || []).length + ' фаз)'],
+      ['tests', 'Тесты (' + (run.suites || []).length + ' прогонов)'],
       ['trace', 'Трейс агента (' + (item.trace || []).length + ' событий)'],
       ['patch', 'Diff агента']
     ];
@@ -288,7 +299,7 @@
       if (key === 'tests') fillTestsPanel(panel, run);
       if (key === 'trace') fillTracePanel(panel, item.trace || [], run.agent);
       if (key === 'patch') {
-        panel.appendChild(el('pre', '', item.patch || 'Агент не внёс изменений в отслеживаемые файлы.'));
+        panel.appendChild(el('pre', '', item.patch || 'Diff отсутствует (режим validate или агент не внёс изменений).'));
       }
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -310,7 +321,7 @@
     (run.suites || []).forEach(suite => {
       const card = el('div', 'suite-card');
       const head = el('div', 'suite-head');
-      head.appendChild(el('strong', 'mono', suite.phase));
+      head.appendChild(el('strong', 'mono', suite.stage + ' · ' + suite.suiteName));
       head.appendChild(el('span', 'badge ' + statusClass(suite.status), suite.status));
       card.appendChild(head);
       if (suite.detail) {
@@ -352,7 +363,7 @@
       ));
     }
     if (!events.length) {
-      panel.appendChild(el('p', 'muted', 'События трейса отсутствуют (кейс пропущен до запуска агента или провайдер не отдал поток).'));
+      panel.appendChild(el('p', 'muted', 'События трейса отсутствуют (режим validate, пропуск на baseline или провайдер не отдал поток).'));
       return;
     }
     events.forEach(ev => {

@@ -1,6 +1,5 @@
 package ru.bench.runner.core;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -10,6 +9,8 @@ import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -19,7 +20,7 @@ import org.jspecify.annotations.Nullable;
 import ru.bench.contract.CaseLoader;
 import ru.bench.contract.CaseSpec;
 import ru.bench.contract.LoadedCase;
-import ru.bench.contract.TestId;
+import ru.bench.contract.SuiteSpec;
 import ru.bench.runner.config.RepoEntry;
 import ru.bench.runner.config.RunnerConfig;
 import ru.bench.runner.git.GitSnapshotBuilder;
@@ -33,12 +34,13 @@ import ru.bench.runner.sandbox.FileOps;
 import ru.bench.runner.sandbox.SandboxManager;
 import ru.bench.runner.spi.AgentProvider;
 import ru.bench.runner.spi.ReportWriter;
-import ru.bench.runner.spi.ShiftLeftTestAdapter;
+import ru.bench.runner.spi.TestSuitePreparer;
 import ru.bench.runner.spi.TraceSink;
 
 /**
- * Основной оркестратор прогона кейсов: последовательно загружает и запускает пачку задач
- * (в разных рабочих папках и репозиториях), изолируя сбой одного кейса от остальных.
+ * Универсальный оркестратор прогона и валидации кейсов.
+ * Работает одинаково для любых наборов тестов (unit, shift-left, integration),
+ * переносит все изменения агента (включая pom.xml и миграции) и накатывает доверенные тесты поверх.
  */
 public final class CaseRunner {
 
@@ -52,7 +54,7 @@ public final class CaseRunner {
 
     private final RunnerConfig config;
     private final CaseLoader caseLoader;
-    private final Map<String, ShiftLeftTestAdapter> shiftLeftAdapters;
+    private final Map<String, TestSuitePreparer> suitePreparers;
     private final GitSnapshotBuilder gitBuilder;
     private final SandboxManager sandboxManager;
     private final MavenRunner mavenRunner;
@@ -64,7 +66,7 @@ public final class CaseRunner {
     public CaseRunner(
             RunnerConfig config,
             CaseLoader caseLoader,
-            Map<String, ShiftLeftTestAdapter> shiftLeftAdapters,
+            Map<String, TestSuitePreparer> suitePreparers,
             GitSnapshotBuilder gitBuilder,
             SandboxManager sandboxManager,
             MavenRunner mavenRunner,
@@ -73,7 +75,7 @@ public final class CaseRunner {
             List<ReportWriter> reportWriters) {
         this.config = config;
         this.caseLoader = caseLoader;
-        this.shiftLeftAdapters = Map.copyOf(shiftLeftAdapters);
+        this.suitePreparers = Map.copyOf(suitePreparers);
         this.gitBuilder = gitBuilder;
         this.sandboxManager = sandboxManager;
         this.mavenRunner = mavenRunner;
@@ -83,7 +85,7 @@ public final class CaseRunner {
     }
 
     /**
-     * Загружает и запускает кейсы по каталогам по одному: один битый case.json не роняет всю пачку.
+     * Последовательно загружает и прогоняет пачку кейсов с агентом: один битый кейс не останавливает остальные.
      */
     public List<CaseRun> runBatchDirs(List<Path> caseDirs, AgentProvider provider, Path batchOutputDir)
             throws IOException {
@@ -91,122 +93,222 @@ public final class CaseRunner {
         List<CaseRun> results = new ArrayList<>(caseDirs.size());
 
         for (Path caseDir : caseDirs) {
-            CaseRun run = loadAndRunSafely(caseDir, provider, batchOutputDir);
+            CaseRun run = executeCaseSafely(caseDir, provider, batchOutputDir, false);
             results.add(run);
-            for (ReportWriter writer : reportWriters) {
-                writer.write(results, batchOutputDir);
-            }
+            writeReports(results, batchOutputDir);
         }
         return results;
     }
 
-    private CaseRun loadAndRunSafely(Path caseDir, AgentProvider provider, Path batchOutputDir) {
+    /**
+     * Валидирует пачку кейсов без запуска агента:
+     * проверяет красный Preflight на baseCommit, чистоту скрытия в 1-коммитном git и зелёный эталон на solutionCommit.
+     */
+    public List<CaseRun> validateBatchDirs(List<Path> caseDirs, Path batchOutputDir) throws IOException {
+        Files.createDirectories(batchOutputDir);
+        List<CaseRun> results = new ArrayList<>(caseDirs.size());
+
+        for (Path caseDir : caseDirs) {
+            CaseRun run = executeCaseSafely(caseDir, null, batchOutputDir, true);
+            results.add(run);
+            writeReports(results, batchOutputDir);
+        }
+        return results;
+    }
+
+    private void writeReports(List<CaseRun> results, Path batchOutputDir) throws IOException {
+        for (ReportWriter writer : reportWriters) {
+            writer.write(results, batchOutputDir);
+        }
+    }
+
+    private CaseRun executeCaseSafely(
+            Path caseDir, @Nullable AgentProvider provider, Path batchOutputDir, boolean validateOnly) {
         long startNanos = System.nanoTime();
         String folderLabel = caseDir.getFileName() == null ? "case" : caseDir.getFileName().toString();
         String safeLabel = folderLabel.replaceAll("[^A-Za-z0-9._-]", "_");
-        String runId = "run-" + RUN_ID_FMT.format(Instant.now()) + "-" + runSeq.incrementAndGet() + "-" + safeLabel;
+        String prefix = validateOnly ? "val-" : "run-";
+        String runId = prefix + RUN_ID_FMT.format(Instant.now()) + "-" + runSeq.incrementAndGet() + "-" + safeLabel;
         Path artifactsDir = FileOps.resolveSafe(batchOutputDir.resolve("cases"), runId);
+        String providerLabel = validateOnly ? "validate" : (provider == null ? "unknown" : provider.id());
 
         try {
             LoadedCase loaded = caseLoader.load(caseDir);
-            return runSingle(loaded, provider, runId, batchOutputDir, artifactsDir, startNanos);
+            return runOrValidateSingle(loaded, provider, providerLabel, runId, batchOutputDir, artifactsDir, startNanos, validateOnly);
         } catch (Exception ex) {
             long durationMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
             return new CaseRun(
                     folderLabel,
                     "unknown",
+                    null,
                     runId,
-                    provider.id(),
+                    providerLabel,
                     "",
+                    null,
                     CaseRun.Status.EVAL_ERROR,
                     durationMs,
-                    "Ошибка загрузки/запуска кейса: " + ex.getMessage(),
+                    "Ошибка загрузки кейса: " + ex.getMessage(),
                     null,
                     List.of(),
                     artifactsDir);
         }
     }
 
-    private CaseRun runSingle(
+    private CaseRun runOrValidateSingle(
             LoadedCase loadedCase,
-            AgentProvider provider,
+            @Nullable AgentProvider provider,
+            String providerLabel,
             String runId,
             Path batchOutputDir,
             Path artifactsDir,
-            long startNanos) throws IOException, InterruptedException {
+            long startNanos,
+            boolean validateOnly) {
         CaseSpec spec = loadedCase.spec();
         String jiraKey = spec.requireJiraKey();
-        RepoEntry repoEntry = config.requireRepo(spec.repoId());
-        @Nullable ShiftLeftTestAdapter shiftLeftAdapter = spec.shiftLeft() == null
-                ? null
-                : requireShiftLeftAdapter(spec.shiftLeftAdapter());
-        @Nullable Path shiftLeftAssets = loadedCase.shiftLeftAssets();
-        @Nullable JsonNode shiftLeftCfg = spec.shiftLeft() == null ? null : spec.shiftLeft().adapterConfig();
-
-        Files.createDirectories(artifactsDir);
+        String repoLabel = spec.effectiveRepoLabel();
+        RepoEntry repoEntry = resolveRepoEntry(spec);
 
         Path evalRunRoot = config.evalRoot().resolve(runId);
         Path agentRunRoot = config.agentRoot().resolve(runId);
+        Path mirrorsCacheRoot = config.runnerPrivateRoot().resolve("mirrors");
         Path rawBaseTree = evalRunRoot.resolve("raw-base");
         Path publicBaseTree = evalRunRoot.resolve("public-base");
-        Path preflightTree = evalRunRoot.resolve("preflight");
-        Path evalShiftLeftTree = evalRunRoot.resolve("eval-shift-left");
-        Path evalUnitTree = evalRunRoot.resolve("eval-unit");
+        Path solutionTree = evalRunRoot.resolve("solution-base");
         Path agentRepo = agentRunRoot.resolve("repo");
         Path agentHome = agentRunRoot.resolve("home");
         Path agentTemp = agentRunRoot.resolve("tmp");
 
-        List<SuiteRun> suites = new ArrayList<>();
+        List<SuiteRun> suiteRuns = new ArrayList<>();
         @Nullable AgentRun agentRun = null;
+        String resolvedBaseCommit = spec.baseCommit() == null ? "" : spec.baseCommit();
+        @Nullable String resolvedSolutionCommit = spec.solutionCommit();
 
         try {
-            // Шаг 1. Экспортируем точный baseCommit из закрытого зеркала.
-            gitBuilder.exportRawBaseCommit(repoEntry.mirrorPath(), spec.baseCommit(), rawBaseTree);
+            Files.createDirectories(artifactsDir);
 
-            // Шаг 2. Preflight ДО агента: включаем shift-left и проверяем, что без логики они реально красные.
-            List<TestId> requiredAfterAgentShiftLeft = List.of();
-            if (spec.shiftLeft() != null && shiftLeftAdapter != null) {
+            if (validateOnly && spec.solutionCommit() == null) {
+                throw new IllegalArgumentException(
+                        "Для команды validate кейс обязан указывать solutionCommit в case.json");
+            }
+
+            // Шаг 1. Подготавливаем git-зеркало (локальное или авто-кэш по repoUrl + branch) и проверяем коммиты.
+            GitSnapshotBuilder.ResolvedRepo repo = gitBuilder.ensureRepoAndCommits(spec, repoEntry, mirrorsCacheRoot);
+            resolvedBaseCommit = repo.baseCommit();
+            resolvedSolutionCommit = repo.solutionCommit();
+
+            GitSnapshotBuilder.CommitDiff testDiff = resolvedSolutionCommit != null
+                    ? GitSnapshotBuilder.filterTestPaths(
+                            gitBuilder.diffPaths(repo.mirrorDir(), resolvedBaseCommit, resolvedSolutionCommit))
+                    : new GitSnapshotBuilder.CommitDiff(List.of(), List.of());
+
+            // Шаг 2. Экспортируем чистое дерево baseCommit через git archive.
+            gitBuilder.exportCommitTree(repo.mirrorDir(), resolvedBaseCommit, rawBaseTree);
+
+            // Шаг 3. Preflight на baseCommit для всех сьютов с checkRedBeforeAgent=true.
+            Map<String, List<String>> requiredAfterAgentBySuite = new HashMap<>();
+            for (SuiteSpec suite : spec.suites()) {
+                if (!suite.shouldCheckRedBeforeAgent()) {
+                    continue;
+                }
+                TestSuitePreparer preparer = requirePreparer(suite.preparer());
+                Path assetsDir = loadedCase.suiteAssets(suite);
+                Path preflightTree = evalRunRoot.resolve("preflight-" + suite.name());
                 FileOps.copyTree(rawBaseTree, preflightTree, Set.of(".git"));
-                shiftLeftAdapter.enable(preflightTree, shiftLeftAssets, shiftLeftCfg);
+
+                if (suite.source() == SuiteSpec.Source.SOLUTION && resolvedSolutionCommit != null) {
+                    applySolutionSuiteTests(repo.mirrorDir(), resolvedSolutionCommit, preflightTree, suite, testDiff);
+                }
+                preparer.prepareForRun(preflightTree, suite, assetsDir);
 
                 SuiteRun preflight = mavenRunner.runSuite(
-                        SuiteRun.Phase.PREFLIGHT_SHIFT_LEFT,
+                        SuiteRun.Stage.PREFLIGHT,
                         preflightTree,
-                        spec.shiftLeft(),
+                        suite,
                         List.of(),
                         repoEntry,
-                        config.mavenRepoLocal(),
-                        artifactsDir.resolve("maven-preflight.log"));
-                suites.add(preflight);
+                        config,
+                        artifactsDir.resolve("maven-preflight-" + suite.name() + ".log"));
+                suiteRuns.add(preflight);
 
-                BaselineValidator.ValidationResult validation = baselineValidator.validate(spec, preflight);
+                BaselineValidator.ValidationResult validation = baselineValidator.validate(suite, preflight);
                 if (validation.decision() != BaselineValidator.Decision.PROCEED_TO_AGENT) {
                     CaseRun.Status skipOrErr = validation.decision() == BaselineValidator.Decision.SKIP_NOT_RED
                             ? CaseRun.Status.SKIPPED_BASELINE_NOT_RED
                             : CaseRun.Status.PREFLIGHT_ERROR;
                     String cleanupNote = cleanupRootsWithWarning(agentRunRoot, evalRunRoot);
-                    String reason = appendNote(validation.reason(), cleanupNote);
                     long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
                     return new CaseRun(
-                            jiraKey, spec.repoId(), runId, provider.id(), spec.baseCommit(),
-                            skipOrErr, elapsed, reason, null, suites, artifactsDir);
+                            jiraKey, repoLabel, spec.branch(), runId, providerLabel,
+                            resolvedBaseCommit, resolvedSolutionCommit, skipOrErr, elapsed,
+                            appendNote(validation.reason(), cleanupNote), null, suiteRuns, artifactsDir);
                 }
-                requiredAfterAgentShiftLeft = validation.requiredAfterAgentTests();
+                requiredAfterAgentBySuite.put(suite.name(), validation.requiredAfterAgentTests());
             }
 
-            // Шаг 3. Чистый 1-коммитный настоящий git агента (без истории решения и без shift-left тестов).
-            String baseHeadSha = gitBuilder.buildCleanAgentRepo(
-                    rawBaseTree, agentRepo, shiftLeftAdapter, shiftLeftAssets, shiftLeftCfg);
+            // Шаг 4. Собираем чистый 1-коммитный git агента (без цепочки решения и без тестов из baseCommit).
+            Map<String, List<String>> baseHidePathsBySuite = new HashMap<>();
+            List<GitSnapshotBuilder.HideHook> hideHooks = new ArrayList<>();
+            Set<String> allMustBeAbsent = new LinkedHashSet<>();
+
+            for (SuiteSpec suite : spec.suites()) {
+                if (suite.source() != SuiteSpec.Source.BASE) {
+                    continue;
+                }
+                TestSuitePreparer preparer = requirePreparer(suite.preparer());
+                Path assetsDir = loadedCase.suiteAssets(suite);
+                List<String> hidePaths = resolveBasePaths(suite, rawBaseTree, testDiff);
+                baseHidePathsBySuite.put(suite.name(), hidePaths);
+                allMustBeAbsent.addAll(hidePaths);
+                hideHooks.add(dir -> preparer.hideFromAgent(dir, suite, assetsDir, hidePaths));
+            }
+
+            gitBuilder.buildCleanAgentRepo(rawBaseTree, agentRepo, hideHooks, allMustBeAbsent);
+
+            // Режим validate: вместо агента прогоняем ВСЕ сьюты на эталонном solutionCommit.
+            if (validateOnly && resolvedSolutionCommit != null) {
+                gitBuilder.exportCommitTree(repo.mirrorDir(), resolvedSolutionCommit, solutionTree);
+                List<SuiteRun> solutionSuites = new ArrayList<>();
+                for (SuiteSpec suite : spec.suites()) {
+                    TestSuitePreparer preparer = requirePreparer(suite.preparer());
+                    Path assetsDir = loadedCase.suiteAssets(suite);
+                    Path valTree = evalRunRoot.resolve("validate-" + suite.name());
+                    FileOps.copyTree(solutionTree, valTree, Set.of(".git"));
+                    preparer.prepareForRun(valTree, suite, assetsDir);
+
+                    SuiteRun valRun = mavenRunner.runSuite(
+                            SuiteRun.Stage.VALIDATE_SOLUTION,
+                            valTree,
+                            suite,
+                            requiredAfterAgentBySuite.getOrDefault(suite.name(), List.of()),
+                            repoEntry,
+                            config,
+                            artifactsDir.resolve("maven-validate-" + suite.name() + ".log"));
+                    suiteRuns.add(valRun);
+                    solutionSuites.add(valRun);
+                }
+                CaseRun.Status verdict = computeValidateVerdict(solutionSuites);
+                String cleanupNote = cleanupRootsWithWarning(agentRunRoot, evalRunRoot);
+                String note = appendNote(buildValidateNote(solutionSuites), cleanupNote);
+                long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+                return new CaseRun(
+                        jiraKey, repoLabel, spec.branch(), runId, providerLabel,
+                        resolvedBaseCommit, resolvedSolutionCommit, verdict, elapsed, note, null, suiteRuns, artifactsDir);
+            }
+
+            if (provider == null) {
+                throw new IllegalStateException("Для режима run требуется AgentProvider");
+            }
+
             FileOps.copyTree(agentRepo, publicBaseTree, Set.of(".git"));
 
-            // Шаг 4. Запуск агента в песочнице с полным списком закрытых путей (cases, зеркало, eval, out).
+            // Шаг 5. Запуск агента в песочнице.
             AgentTask agentTask = new AgentTask(jiraKey, spec.effectivePrompt(), agentRepo, agentHome, agentTemp);
             SandboxPolicy policy = new SandboxPolicy(
                     List.of(
                             config.runnerPrivateRoot(),
                             config.evalRoot(),
                             loadedCase.caseDir(),
-                            repoEntry.mirrorPath(),
+                            repo.mirrorDir(),
                             batchOutputDir),
                     config.deniedShellPatterns());
 
@@ -221,55 +323,54 @@ public final class CaseRunner {
                         traceSink);
             }
 
-            capturePatchBestEffort(agentRepo, baseHeadSha, artifactsDir.resolve("agent.patch"));
+            capturePatchBestEffort(publicBaseTree, agentRepo, artifactsDir.resolve("agent.patch"));
 
-            // Шаг 5. Два независимых Maven-прогона ПОСЛЕ агента (shift-left и unit изолированы друг от друга).
-            SuiteRun shiftLeftAfter = null;
-            if (spec.shiftLeft() != null && shiftLeftAdapter != null) {
-                FileOps.copyTree(rawBaseTree, evalShiftLeftTree, Set.of(".git"));
-                FileOps.syncAllowedSolutionChanges(publicBaseTree, agentRepo, evalShiftLeftTree, spec.solutionPaths());
-                shiftLeftAdapter.enable(evalShiftLeftTree, shiftLeftAssets, shiftLeftCfg);
+            // Шаг 6. Независимая оценка каждого сьюта поверх ВСЕХ изменений агента + доверенных тестов.
+            List<SuiteRun> evalSuites = new ArrayList<>();
+            for (SuiteSpec suite : spec.suites()) {
+                TestSuitePreparer preparer = requirePreparer(suite.preparer());
+                Path assetsDir = loadedCase.suiteAssets(suite);
+                Path evalSuiteTree = evalRunRoot.resolve("eval-" + suite.name());
 
-                shiftLeftAfter = mavenRunner.runSuite(
-                        SuiteRun.Phase.EVAL_SHIFT_LEFT,
-                        evalShiftLeftTree,
-                        spec.shiftLeft(),
-                        requiredAfterAgentShiftLeft,
-                        repoEntry,
-                        config.mavenRepoLocal(),
-                        artifactsDir.resolve("maven-eval-shift-left.log"));
-                suites.add(shiftLeftAfter);
-            }
+                FileOps.copyTree(rawBaseTree, evalSuiteTree, Set.of(".git"));
+                FileOps.syncAllCandidateChanges(publicBaseTree, agentRepo, evalSuiteTree);
 
-            SuiteRun unitAfter = null;
-            if (spec.unit() != null) {
-                // Строим unit-дерево из rawBaseTree (без агентского hidden-overlay), затем переносим только дельту кандидата.
-                FileOps.copyTree(rawBaseTree, evalUnitTree, Set.of(".git"));
-                FileOps.syncAllowedSolutionChanges(publicBaseTree, agentRepo, evalUnitTree, spec.solutionPaths());
-                Path unitAssets = loadedCase.unitAssets();
-                if (unitAssets != null) {
-                    FileOps.applyOverlay(unitAssets, evalUnitTree);
+                switch (suite.source()) {
+                    case BASE -> {
+                        List<String> trustedPaths = baseHidePathsBySuite.getOrDefault(suite.name(), List.of());
+                        FileOps.restoreTrustedPaths(rawBaseTree, evalSuiteTree, trustedPaths);
+                        preparer.prepareForRun(evalSuiteTree, suite, assetsDir);
+                    }
+                    case SOLUTION -> {
+                        if (resolvedSolutionCommit == null) {
+                            throw new IllegalStateException("solutionCommit отсутствует для сьюта " + suite.name());
+                        }
+                        applySolutionSuiteTests(repo.mirrorDir(), resolvedSolutionCommit, evalSuiteTree, suite, testDiff);
+                        preparer.prepareForRun(evalSuiteTree, suite, assetsDir);
+                    }
+                    case OVERLAY -> preparer.prepareForRun(evalSuiteTree, suite, assetsDir);
                 }
 
-                unitAfter = mavenRunner.runSuite(
-                        SuiteRun.Phase.EVAL_UNIT,
-                        evalUnitTree,
-                        spec.unit(),
-                        List.of(),
+                SuiteRun evalRun = mavenRunner.runSuite(
+                        SuiteRun.Stage.EVAL,
+                        evalSuiteTree,
+                        suite,
+                        requiredAfterAgentBySuite.getOrDefault(suite.name(), List.of()),
                         repoEntry,
-                        config.mavenRepoLocal(),
-                        artifactsDir.resolve("maven-eval-unit.log"));
-                suites.add(unitAfter);
+                        config,
+                        artifactsDir.resolve("maven-eval-" + suite.name() + ".log"));
+                suiteRuns.add(evalRun);
+                evalSuites.add(evalRun);
             }
 
-            CaseRun.Status verdict = computeFinalVerdict(agentRun, shiftLeftAfter, unitAfter);
+            CaseRun.Status verdict = computeFinalVerdict(agentRun, evalSuites);
             String cleanupNote = cleanupRootsWithWarning(agentRunRoot, evalRunRoot);
-            String note = appendNote(buildSummaryNote(agentRun, shiftLeftAfter, unitAfter), cleanupNote);
+            String note = appendNote(buildSummaryNote(agentRun, evalSuites), cleanupNote);
             long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
 
             return new CaseRun(
-                    jiraKey, spec.repoId(), runId, provider.id(), spec.baseCommit(),
-                    verdict, elapsed, note, agentRun, suites, artifactsDir);
+                    jiraKey, repoLabel, spec.branch(), runId, providerLabel,
+                    resolvedBaseCommit, resolvedSolutionCommit, verdict, elapsed, note, agentRun, suiteRuns, artifactsDir);
         } catch (Exception ex) {
             if (ex instanceof InterruptedException) {
                 Thread.currentThread().interrupt();
@@ -278,13 +379,132 @@ public final class CaseRunner {
             String note = appendNote("Ошибка выполнения кейса: " + ex.getMessage(), cleanupNote);
             long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
             return new CaseRun(
-                    jiraKey, spec.repoId(), runId, provider.id(), spec.baseCommit(),
-                    CaseRun.Status.EVAL_ERROR, elapsed, note, agentRun, suites, artifactsDir);
+                    jiraKey, repoLabel, spec.branch(), runId, providerLabel,
+                    resolvedBaseCommit, resolvedSolutionCommit, CaseRun.Status.EVAL_ERROR, elapsed,
+                    note, agentRun, suiteRuns, artifactsDir);
         } finally {
-            // Страховочная уборка скопированного профиля с авторизацией и временных деревьев оценки.
             cleanupQuietly(agentRunRoot);
             cleanupQuietly(evalRunRoot);
         }
+    }
+
+    private RepoEntry resolveRepoEntry(CaseSpec spec) {
+        RepoEntry found = config.findRepo(spec.repoId());
+        if (found != null) {
+            return found;
+        }
+        if (spec.repoUrl() != null) {
+            return RepoEntry.empty();
+        }
+        throw new IllegalArgumentException(
+                "Репозиторий '" + spec.repoId() + "' не зарегистрирован в runner-config.json и в кейсе не задан repoUrl");
+    }
+
+    private List<String> resolveBasePaths(
+            SuiteSpec suite, Path rawBaseTree, GitSnapshotBuilder.CommitDiff testDiff) {
+        if (!suite.testPaths().isEmpty()) {
+            return suite.testPaths();
+        }
+        List<String> inferred = new ArrayList<>();
+        for (String rel : testDiff.allPaths()) {
+            if (Files.exists(FileOps.resolveSafe(rawBaseTree, rel))) {
+                inferred.add(rel);
+            }
+        }
+        return inferred;
+    }
+
+    private void applySolutionSuiteTests(
+            Path mirrorDir,
+            String solutionCommit,
+            Path targetDir,
+            SuiteSpec suite,
+            GitSnapshotBuilder.CommitDiff testDiff) throws IOException, InterruptedException {
+        if (!suite.testPaths().isEmpty()) {
+            gitBuilder.applyPathsFromCommit(mirrorDir, solutionCommit, targetDir, suite.testPaths(), List.of());
+            return;
+        }
+        if (testDiff.allPaths().isEmpty()) {
+            throw new IllegalStateException("В сьюте '" + suite.name()
+                    + "' (source=SOLUTION) не указаны testPaths, а в diff baseCommit..solutionCommit "
+                    + "не найдено изменений в src/test/**");
+        }
+        gitBuilder.applyPathsFromCommit(
+                mirrorDir, solutionCommit, targetDir, testDiff.addedOrModified(), testDiff.deleted());
+    }
+
+    private TestSuitePreparer requirePreparer(String id) {
+        TestSuitePreparer preparer = suitePreparers.get(id);
+        if (preparer == null) {
+            throw new IllegalArgumentException(
+                    "Неизвестный TestSuitePreparer '" + id + "'. Доступны: " + suitePreparers.keySet());
+        }
+        return preparer;
+    }
+
+    private void capturePatchBestEffort(Path publicBaseTree, Path agentRepo, Path patchFile) {
+        try {
+            String patch = gitBuilder.captureCandidatePatch(publicBaseTree, agentRepo);
+            Files.writeString(patchFile, patch, StandardCharsets.UTF_8);
+        } catch (Exception ex) {
+            try {
+                Files.writeString(patchFile, "# Не удалось снять diff: " + ex.getMessage(), StandardCharsets.UTF_8);
+            } catch (IOException ignored) {
+                // Игнорируем вторичную ошибку записи диагностического файла.
+            }
+        }
+    }
+
+    private static CaseRun.Status computeValidateVerdict(List<SuiteRun> solutionSuites) {
+        if (solutionSuites.stream().anyMatch(CaseRunner::isInfraFailure)) {
+            return CaseRun.Status.EVAL_ERROR;
+        }
+        boolean allPassed = !solutionSuites.isEmpty()
+                && solutionSuites.stream().allMatch(s -> s.status() == SuiteRun.Status.PASSED);
+        return allPassed ? CaseRun.Status.PASSED : CaseRun.Status.FAILED;
+    }
+
+    private static CaseRun.Status computeFinalVerdict(AgentRun agentRun, List<SuiteRun> evalSuites) {
+        if (evalSuites.stream().anyMatch(CaseRunner::isInfraFailure)) {
+            return CaseRun.Status.EVAL_ERROR;
+        }
+        boolean allPassed = !evalSuites.isEmpty()
+                && evalSuites.stream().allMatch(s -> s.status() == SuiteRun.Status.PASSED);
+        if (allPassed) {
+            return CaseRun.Status.PASSED;
+        }
+        if (agentRun.timedOut() || (agentRun.exitCode() != null && agentRun.exitCode() != 0)) {
+            return CaseRun.Status.AGENT_ERROR;
+        }
+        return CaseRun.Status.FAILED;
+    }
+
+    private static boolean isInfraFailure(SuiteRun run) {
+        return run.status() == SuiteRun.Status.REPORT_ERROR || run.status() == SuiteRun.Status.TIMEOUT;
+    }
+
+    private static String buildValidateNote(List<SuiteRun> solutionSuites) {
+        List<String> parts = new ArrayList<>();
+        for (SuiteRun s : solutionSuites) {
+            parts.add(s.suiteName() + " (solution): " + s.status());
+        }
+        return String.join("; ", parts);
+    }
+
+    private static String buildSummaryNote(AgentRun agent, List<SuiteRun> evalSuites) {
+        List<String> parts = new ArrayList<>();
+        if (agent.timedOut()) {
+            parts.add("Агент остановлен по таймауту (проверили частичный результат)");
+        } else if (agent.exitCode() != null && agent.exitCode() != 0) {
+            parts.add("CLI агента завершился с кодом " + agent.exitCode());
+        }
+        if (agent.errorMessage() != null && !agent.errorMessage().isBlank()) {
+            parts.add("ошибка чтения потока агента: " + agent.errorMessage());
+        }
+        for (SuiteRun s : evalSuites) {
+            parts.add(s.suiteName() + ": " + s.status());
+        }
+        return String.join("; ", parts);
     }
 
     private static @Nullable String cleanupRootsWithWarning(Path agentRunRoot, Path evalRunRoot) {
@@ -312,68 +532,5 @@ public final class CaseRunner {
         } catch (IOException ignored) {
             // Основная попытка уже отражена в cleanupRootsWithWarning.
         }
-    }
-
-    private void capturePatchBestEffort(Path agentRepo, String baseHeadSha, Path patchFile) {
-        try {
-            String patch = gitBuilder.captureCandidatePatch(agentRepo, baseHeadSha);
-            Files.writeString(patchFile, patch, StandardCharsets.UTF_8);
-        } catch (Exception ex) {
-            // Сбой снятия диагностического diff не должен срывать оценку решения в Maven.
-            try {
-                Files.writeString(patchFile, "# Не удалось снять diff: " + ex.getMessage(), StandardCharsets.UTF_8);
-            } catch (IOException ignored) {
-                // Игнорируем вторичную ошибку записи диагностического файла.
-            }
-        }
-    }
-
-    private ShiftLeftTestAdapter requireShiftLeftAdapter(String id) {
-        ShiftLeftTestAdapter adapter = shiftLeftAdapters.get(id);
-        if (adapter == null) {
-            throw new IllegalArgumentException(
-                    "Неизвестный shiftLeftAdapter '" + id + "'. Доступны: " + shiftLeftAdapters.keySet());
-        }
-        return adapter;
-    }
-
-    private static CaseRun.Status computeFinalVerdict(
-            AgentRun agentRun, @Nullable SuiteRun shiftLeftAfter, @Nullable SuiteRun unitAfter) {
-        if (isInfraFailure(shiftLeftAfter) || isInfraFailure(unitAfter)) {
-            return CaseRun.Status.EVAL_ERROR;
-        }
-        boolean shiftLeftOk = shiftLeftAfter == null || shiftLeftAfter.status() == SuiteRun.Status.PASSED;
-        boolean unitOk = unitAfter == null || unitAfter.status() == SuiteRun.Status.PASSED;
-        if (shiftLeftOk && unitOk) {
-            return CaseRun.Status.PASSED;
-        }
-        if (agentRun.timedOut() || (agentRun.exitCode() != null && agentRun.exitCode() != 0)) {
-            return CaseRun.Status.AGENT_ERROR;
-        }
-        return CaseRun.Status.FAILED;
-    }
-
-    private static boolean isInfraFailure(@Nullable SuiteRun run) {
-        return run != null && (run.status() == SuiteRun.Status.REPORT_ERROR || run.status() == SuiteRun.Status.TIMEOUT);
-    }
-
-    private static String buildSummaryNote(
-            AgentRun agent, @Nullable SuiteRun shiftLeft, @Nullable SuiteRun unit) {
-        List<String> parts = new ArrayList<>();
-        if (agent.timedOut()) {
-            parts.add("Агент остановлен по таймауту (проверили частичный результат)");
-        } else if (agent.exitCode() != null && agent.exitCode() != 0) {
-            parts.add("CLI агента завершился с кодом " + agent.exitCode());
-        }
-        if (agent.errorMessage() != null && !agent.errorMessage().isBlank()) {
-            parts.add("ошибка чтения потока агента: " + agent.errorMessage());
-        }
-        if (shiftLeft != null) {
-            parts.add("shift-left: " + shiftLeft.status());
-        }
-        if (unit != null) {
-            parts.add("unit: " + unit.status());
-        }
-        return String.join("; ", parts);
     }
 }

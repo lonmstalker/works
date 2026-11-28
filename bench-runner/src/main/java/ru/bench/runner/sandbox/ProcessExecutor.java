@@ -15,6 +15,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import org.jspecify.annotations.Nullable;
+import ru.bench.contract.Strings;
 
 /**
  * Кроссплатформенный запуск внешних процессов (Windows / Linux / macOS)
@@ -24,10 +25,12 @@ public final class ProcessExecutor {
 
     private static final List<String> SAFE_HOST_ENV_KEYS = List.of(
             "PATH", "SystemRoot", "COMSPEC", "PATHEXT", "JAVA_HOME",
+            "M2_HOME", "MAVEN_HOME", "JDK_JAVA_OPTIONS",
             "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
             "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL",
             "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
-            "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS");
+            "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS",
+            "GIT_SSH_COMMAND", "SSH_AUTH_SOCK");
 
     public record Result(int exitCode, boolean timedOut, String stdout, String stderr) {}
 
@@ -47,7 +50,7 @@ public final class ProcessExecutor {
         if (!isWindows() || command.isEmpty()) {
             return command;
         }
-        String rawExecutable = command.getFirst();
+        String rawExecutable = command.get(0);
         String resolvedExecutable = resolveWindowsExecutable(rawExecutable, env);
         List<String> effective = resolvedExecutable.equals(rawExecutable)
                 ? command
@@ -71,8 +74,8 @@ public final class ProcessExecutor {
         if (trimmed.isEmpty() || hasKnownWindowsExtension(trimmed)) {
             return trimmed;
         }
-        String pathExtRaw = getEnvIgnoreCase(env, "PATHEXT");
-        String[] exts = (pathExtRaw == null || pathExtRaw.isBlank() ? ".COM;.EXE;.BAT;.CMD" : pathExtRaw).split(";");
+        String pathExtRaw = findEnvIgnoreCase(env, "PATHEXT");
+        String[] exts = (pathExtRaw == null ? ".COM;.EXE;.BAT;.CMD" : pathExtRaw).split(";");
 
         // Если передан относительный/абсолютный путь без расширения — проверяем расширения прямо рядом с ним.
         if (trimmed.contains("\\") || trimmed.contains("/")) {
@@ -85,8 +88,8 @@ public final class ProcessExecutor {
             return trimmed;
         }
 
-        String pathRaw = getEnvIgnoreCase(env, "PATH");
-        if (pathRaw == null || pathRaw.isBlank()) {
+        String pathRaw = findEnvIgnoreCase(env, "PATH");
+        if (pathRaw == null) {
             return trimmed;
         }
         for (String dir : pathRaw.split(java.util.regex.Pattern.quote(File.pathSeparator))) {
@@ -114,14 +117,20 @@ public final class ProcessExecutor {
         return lower.endsWith(".exe") || lower.endsWith(".cmd") || lower.endsWith(".bat") || lower.endsWith(".com");
     }
 
-    private static @Nullable String getEnvIgnoreCase(Map<String, String> env, String key) {
-        String direct = env.get(key);
+    /**
+     * Регистронезависимый поиск непустой переменной окружения (важно на Windows, где имена env регистронезависимы).
+     */
+    public static @Nullable String findEnvIgnoreCase(Map<String, String> env, String key) {
+        String direct = Strings.normalizeBlank(env.get(key));
         if (direct != null) {
             return direct;
         }
         for (Map.Entry<String, String> entry : env.entrySet()) {
             if (entry.getKey().equalsIgnoreCase(key)) {
-                return entry.getValue();
+                String value = Strings.normalizeBlank(entry.getValue());
+                if (value != null) {
+                    return value;
+                }
             }
         }
         return null;
@@ -149,8 +158,8 @@ public final class ProcessExecutor {
         ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
         ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
 
-        Thread outReader = Thread.ofVirtual().start(() -> drain(process.getInputStream(), outBuf));
-        Thread errReader = Thread.ofVirtual().start(() -> drain(process.getErrorStream(), errBuf));
+        Thread outReader = startDaemon("proc-stdout", () -> drain(process.getInputStream(), outBuf));
+        Thread errReader = startDaemon("proc-stderr", () -> drain(process.getErrorStream(), errBuf));
 
         boolean timedOut = false;
         try {
@@ -188,6 +197,13 @@ public final class ProcessExecutor {
         }
         env.putAll(overrides);
         return env;
+    }
+
+    public static Thread startDaemon(String name, Runnable task) {
+        Thread thread = new Thread(task, name);
+        thread.setDaemon(true);
+        thread.start();
+        return thread;
     }
 
     public static void killProcessTree(Process process) {

@@ -29,6 +29,7 @@ import ru.bench.runner.model.AgentTask;
 import ru.bench.runner.model.SandboxPolicy;
 import ru.bench.runner.model.TraceEvent;
 import ru.bench.runner.sandbox.FileOps;
+import ru.bench.runner.sandbox.ProcessExecutor;
 import ru.bench.runner.spi.AgentProvider;
 import ru.bench.runner.spi.TraceSink;
 
@@ -78,7 +79,8 @@ public final class GigaCodeProvider implements AgentProvider {
         Files.createDirectories(sandboxGigaHome);
 
         Path sourceHome = resolveHostGigaCodeHome(config);
-        boolean explicitSource = config.homeTemplate() != null || findEnvIgnoreCase("GIGACODE_HOME") != null;
+        boolean explicitSource = config.homeTemplate() != null
+                || ProcessExecutor.findEnvIgnoreCase(hostEnv, "GIGACODE_HOME") != null;
         if (sourceHome != null && Files.isDirectory(sourceHome)) {
             FileOps.copyTree(sourceHome, sandboxGigaHome, config.copyExcludeNames());
         } else if (explicitSource) {
@@ -112,7 +114,7 @@ public final class GigaCodeProvider implements AgentProvider {
         boolean[] seenTools = {false};
         boolean[] seenThinking = {false};
 
-        Thread stderrReader = Thread.ofVirtual().start(() -> readStderr(io, trace));
+        Thread stderrReader = ProcessExecutor.startDaemon("gigacode-stderr", () -> readStderr(io, trace));
         try (BufferedReader reader = new BufferedReader(
                 new InputStreamReader(io.stdout(), StandardCharsets.UTF_8))) {
             String line;
@@ -146,24 +148,11 @@ public final class GigaCodeProvider implements AgentProvider {
         if (config.homeTemplate() != null) {
             return PathResolver.resolveOptional(config.homeTemplate(), hostEnv, hostUserHome);
         }
-        String envGigaHome = findEnvIgnoreCase("GIGACODE_HOME");
+        String envGigaHome = ProcessExecutor.findEnvIgnoreCase(hostEnv, "GIGACODE_HOME");
         if (envGigaHome != null) {
             return PathResolver.resolveOptional(envGigaHome, hostEnv, hostUserHome);
         }
         return Path.of(hostUserHome).resolve(".gigacode").toAbsolutePath().normalize();
-    }
-
-    private @Nullable String findEnvIgnoreCase(String key) {
-        String direct = hostEnv.get(key);
-        if (direct != null && !direct.isBlank()) {
-            return direct;
-        }
-        for (Map.Entry<String, String> entry : hostEnv.entrySet()) {
-            if (entry.getKey().equalsIgnoreCase(key) && entry.getValue() != null && !entry.getValue().isBlank()) {
-                return entry.getValue();
-            }
-        }
-        return null;
     }
 
     /**
@@ -188,7 +177,7 @@ public final class GigaCodeProvider implements AgentProvider {
         }
         Map<String, String> env = new HashMap<>();
         for (String name : envNames) {
-            String value = findEnvIgnoreCase(name);
+            String value = ProcessExecutor.findEnvIgnoreCase(hostEnv, name);
             if (value != null) {
                 env.put(name, value);
             }

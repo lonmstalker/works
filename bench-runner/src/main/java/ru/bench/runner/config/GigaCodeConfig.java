@@ -3,6 +3,7 @@ package ru.bench.runner.config;
 import java.util.List;
 import java.util.Set;
 import org.jspecify.annotations.Nullable;
+import ru.bench.contract.Strings;
 
 /**
  * Эксплуатационные настройки GigaCode CLI (раздел providers.gigacode в runner-config.json).
@@ -26,9 +27,9 @@ public record GigaCodeConfig(
             "tmp", "cache", "logs", "GIGACODE.local.md");
 
     public GigaCodeConfig {
-        homeTemplate = (homeTemplate == null || homeTemplate.isBlank()) ? null : homeTemplate.trim();
-        executable = (executable == null || executable.isBlank()) ? "gigacode" : executable.trim();
-        approvalMode = (approvalMode == null || approvalMode.isBlank()) ? "yolo" : approvalMode.trim();
+        homeTemplate = Strings.normalizeBlank(homeTemplate);
+        executable = Strings.defaultIfBlank(executable, "gigacode");
+        approvalMode = Strings.defaultIfBlank(approvalMode, "yolo");
         extraArgs = extraArgs == null ? List.of() : List.copyOf(extraArgs);
         trustMcps = trustMcps == null ? Boolean.TRUE : trustMcps;
         allowedMcps = allowedMcps == null ? List.of() : List.copyOf(allowedMcps);

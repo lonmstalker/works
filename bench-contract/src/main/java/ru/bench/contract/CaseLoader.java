@@ -42,13 +42,12 @@ public final class CaseLoader {
     }
 
     private static void validateAssetsExist(LoadedCase loaded) throws IOException {
-        Path shiftLeftAssets = loaded.shiftLeftAssets();
-        if (shiftLeftAssets != null && !Files.isDirectory(shiftLeftAssets)) {
-            throw new IOException("Каталог ассетов shift-left не найден или не является директорией: " + shiftLeftAssets);
-        }
-        Path unitAssets = loaded.unitAssets();
-        if (unitAssets != null && !Files.isDirectory(unitAssets)) {
-            throw new IOException("Каталог ассетов unit не найден или не является директорией: " + unitAssets);
+        for (SuiteSpec suite : loaded.spec().suites()) {
+            Path assets = loaded.suiteAssets(suite);
+            if (assets != null && !Files.isDirectory(assets)) {
+                throw new IOException("Каталог ассетов сьюта '" + suite.name()
+                        + "' не найден или не является директорией: " + assets);
+            }
         }
     }
 }
